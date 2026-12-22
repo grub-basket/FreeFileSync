@@ -844,7 +844,7 @@ private:
         bool clnt = false;
         bool utf8 = false;
     };
-    using FeatureList = std::unordered_map<Zstring /*server name*/, Features, StringHashAsciiNoCase, StringEqualAsciiNoCase>;
+    using FeatureList = std::unordered_map<Zstring /*server name:port*/, Features, StringHashAsciiNoCase, StringEqualAsciiNoCase>;
 
     inline static constinit Global<Protected<FeatureList>> globalServerFeatures_; //keep outside function-scope to avoid magic statics!
 
@@ -858,9 +858,12 @@ private:
             if (!sf)
                 throw SysError(formatSystemError("FtpSession::getFeatureSupport", L"", L"Function call not allowed during application shutdown."));
 
+            //same host, different port => different server!
+            const Zstring serverId = sessionCfg_.deviceId.server + Zstr(':') + numberTo<Zstring>(sessionCfg_.deviceId.port);
+
             sf->access([&](const FeatureList& featList)
             {
-                auto it = featList.find(sessionCfg_.deviceId.server);
+                auto it = featList.find(serverId);
                 if (it != featList.end())
                     featureCache_ = it->second;
             });
@@ -871,7 +874,7 @@ private:
                 featureCache_ = parseFeatResponse(runSingleFtpCommand("*FEAT", false /*requireUtf8*/)); //throw SysError, (SysErrorFtpProtocol)
                 //used by initUtf8()! => requireUtf8 = false!!!
 
-                sf->access([&](FeatureList& feat) { feat.emplace(sessionCfg_.deviceId.server, *featureCache_); });
+                sf->access([&](FeatureList& feat) { feat.emplace(serverId, *featureCache_); });
             }
         }
         return (*featureCache_).*status;
