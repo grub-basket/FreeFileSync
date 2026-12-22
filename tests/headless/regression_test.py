@@ -140,7 +140,7 @@ def read_error_keeps_db_entry_with_pipe_in_name():
 def cancel_during_verify_keeps_a_copy():
     """Stopping while a copied file is verified must leave the old or the new version, not nothing."""
     s = Scenario("verify-cancel")
-    s.write_big("L/big.bin", 1000, now()); s.write("R/big.bin", b"old", now() - 5000)
+    s.write_big("L/big.bin", 200, now()); s.write("R/big.bin", b"old", now() - 5000)
     r = s.run("cancel=LOG Verifying", verify=1, **MIRROR)
     expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
     expect((s.R / "big.bin").exists(), "neither the old nor the new version is left", r)
@@ -149,9 +149,79 @@ def cancel_during_verify_keeps_a_copy():
 @test
 def source_changed_during_verify_keeps_a_copy():
     s = Scenario("verify-changed")
-    src = s.write_big("L/log.txt", 500, now()); s.write("R/log.txt", b"old", now() - 5000)
+    src = s.write_big("L/log.txt", 100, now()); s.write("R/log.txt", b"old", now() - 5000)
     r = s.run(f"hook=LOG Verifying::printf more >> '{src}'", verify=1, **MIRROR)
     expect((s.R / "log.txt").exists(), "neither the old nor the new version is left", r)
+
+
+@test
+def failed_verify_keeps_old_version():
+    """The old version may only be removed after the new one was verified; nothing else may be left behind."""
+    for how in ("cancel", "changed"):
+        for src, trg, delete in (("L", "R", "permanent"), ("R", "L", "permanent"), ("L", "R", "versioning"), ("L", "R", "recycler")):
+            s = Scenario("verify-old")
+            f = s.write_big(f"{src}/log.txt", 100, now()); s.write(f"{trg}/log.txt", b"old", now() - 5000)
+            r = s.run("cancel=LOG Verifying" if how == "cancel" else f"hook=LOG Verifying::printf more >> '{f}'", verify=1,
+                      variant="mirror" if src == "L" else "twoway",  # twoway without database: newer file wins
+                      delete=delete, versdir=s.root / "V", versstyle="file")
+            expect("Verifying" in r.out, "test setup: nothing was verified", r)
+            expect((s.root / trg / "log.txt").read_bytes() == b"old", f"the old version is gone ({how}, {src} -> {trg}, {delete})", r)
+            expect(not list(s.trash.iterdir()), "the old version was moved to the recycle bin without need", r)
+            expect(not [n for n in s.tree(trg) if "ffs_tmp" in n], "temporary file left behind", r)
+            expect(not (s.root / "V").exists() or not list((s.root / "V").rglob("*.txt*")), "the old version was archived without need", r)
+
+
+def move_away_while_copying(s, f):
+    """hook: once the new file has some data, take the source away: it is still copied to the end, but can't be opened for verification"""
+    return f"hook=LOG Updating::until find '{s.R}' -type f -size +100k | grep -q .; do :; done; mv '{f}' '{s.root}/gone'"
+
+
+@test
+def verify_works_after_retry():
+    for opts in (dict(), dict(failsafe=0)):
+        for old in ("old", None):
+            s = Scenario("verify-retry")
+            f = s.write_big("L/log.txt", 50 if old else 100, now())
+            if old:
+                s.write("R/log.txt", old, now() - 5000)
+                hooks = [move_away_while_copying(s, f), f"hook=ERROR::mv '{s.root}/gone' '{f}'"]
+            else:  # a new file whose source is gone is no error: change the source instead
+                hooks = [f"hook=LOG Verifying::printf more >> '{f}'"]
+            r = s.run(*hooks, "onerror=retry:2", verify=1, **MIRROR, **opts)
+            expect(r.has("ERROR .*verification"), "test setup: the first verification should have failed", r)
+            expect((s.R / "log.txt").exists() and (s.R / "log.txt").read_bytes() == f.read_bytes(), "the retry did not copy the file", r)
+            expect(not [n for n in s.tree("R") if "ffs_tmp" in n], "temporary file left behind", r)
+
+
+@test
+def cancelled_verify_without_failsafe_copy_keeps_a_copy():
+    """Without temporary file the old version is deleted first, so an unverified new version must be kept, but never a wrong one."""
+    for opts in (dict(failsafe=0), dict(right="cloud:")):
+        s = Scenario("verify-direct")
+        if "right" in opts:
+            opts["right"] += str(s.R)
+        s.write_big("L/big.bin", 100, now()); s.write("R/big.bin", b"old", now() - 5000)
+        r = s.run("cancel=LOG Verifying", verify=1, **opts, **MIRROR)
+        expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
+        expect((s.R / "big.bin").exists(), "neither the old nor the new version is left", r)
+        expect((s.R / "big.bin").read_bytes() == (s.L / "big.bin").read_bytes(), "the new version is incomplete", r)
+
+
+@test
+def source_error_during_verify_without_failsafe_copy():
+    """Read error on source: keep the only copy. With versioning a retry must not replace the archived old version."""
+    s = Scenario("verify-direct-err")
+    f = s.write_big("L/a.bin", 50, now()); s.write("R/a.bin", b"old", now() - 5000)
+    r = s.run(move_away_while_copying(s, f),verify=1, failsafe=0, **MIRROR)
+    expect("Verifying" in r.out and "errors=1" in r.out, "test setup: only the verification should have failed", r)
+    expect((s.R / "a.bin").exists() and (s.R / "a.bin").stat().st_size == (s.root / "gone").stat().st_size, "the only copy was deleted", r)
+
+    s = Scenario("verify-direct-vers")
+    f = s.write_big("L/a.bin", 50, now()); s.write("R/a.bin", b"old", now() - 5000)
+    r = s.run(move_away_while_copying(s, f),f"hook=ERROR::mv '{s.root}/gone' '{f}'", "onerror=retry:1", verify=1, failsafe=0, variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect("Verifying" in r.out and "ERROR" in r.out, "test setup: the first verification should have failed", r)
+    expect((s.root / "V/a.bin").read_bytes() == b"old", "the archived old version was replaced", r)
+    expect((s.R / "a.bin").exists(), "the retry did not copy the file", r)
 
 
 @test
@@ -203,6 +273,65 @@ def deleted_source_file_is_still_no_error():
     expect("errors=0" in r.out and set(s.tree("R")) == {"f0.txt", "f1.txt", "f2.txt", "f4.txt"}, "should be ignored", r)
 
 
+@test
+def deleted_source_folder_and_link_are_still_no_error():
+    s = Scenario("source-dir-deleted")
+    s.write("L/a/first.txt", "x"); s.write("L/b/f.txt", "x"); (s.L / "link").symlink_to("nowhere")
+    r = s.run(f"hook=LOG Creating folder .*/a::mv '{s.L}/b' '{s.L}/link' '{s.root}/trash/'", variant="update", delete="permanent", symlinks="link")
+    expect("not existing" in r.out and "errors=0" in r.out and set(s.tree("R")) == {"a", "a/first.txt"}, "should be ignored", r)
+
+
+@test
+def vanished_source_volume_is_an_error_for_symlinks():
+    s = Scenario("source-gone-links")
+    for i in range(20):
+        (s.L / f"l{i:02}").symlink_to("nowhere")
+    r = s.run(f"hook=LOG Creating symbolic link .*l05::mv '{s.L}' '{s.root}/unplugged'", locks=0, symlinks="link", **MIRROR)
+    copied = len(os.listdir(s.R))
+    expect(0 < copied < 20, "test setup: the folder should have vanished half-way", r)
+    expect("errors=0" not in r.out, f"only {copied} of 20 links were copied, but no error was reported", r)
+
+
+@test
+def vanished_source_keeps_links_and_directly_overwritten_files():
+    """If the source is gone, the version on the target must not be deleted in preparation of an update that can't work."""
+    for name, opts in (("link", dict(symlinks="link")), ("file", dict(failsafe=0))):
+        s = Scenario("source-gone-update")
+        s.write("L/0.txt", "x")
+        if name == "link":
+            (s.L / "z").symlink_to("new"); (s.R / "z").symlink_to("old")
+            os.utime(s.R / "z", (now() - 5000, now() - 5000), follow_symlinks=False)
+        else:
+            s.write("L/z", "longer than before", now()); s.write("R/z", "old", now() - 5000)
+        r = s.run(f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/unplugged'", locks=0, **opts, **MIRROR)
+        expect("Updating" in r.out and "errors=0" not in r.out, "test setup: the update should have failed", r)
+        expect(os.path.lexists(s.R / "z"), f"the old version of the {name} is gone", r)
+
+
+@test
+def vanished_source_during_move_keeps_target_file():
+    """A move that fails is replaced by delete + copy. Without source nothing can be copied, so nothing may be deleted."""
+    for back in (False, True):
+        s = Scenario("source-gone-move")
+        s.write("L/old/a.txt", "precious", now() - 5000); s.write("L/keep.txt", "x", now() - 5000)
+        s.run(variant="twoway", delete="permanent")
+        expect(s.read("R/old/a.txt") == "precious", "test setup: first sync failed")
+        (s.L / "new").mkdir(); os.rename(s.L / "old/a.txt", s.L / "new/a.txt"); s.remove("L/old")
+        hooks = [f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/unplugged'"]
+        if back:  # reconnected while the error message is shown
+            hooks += [f"hook=ERROR::mv '{s.root}/unplugged' '{s.L}'", "onerror=retry:1"]
+        r = s.run(*hooks, locks=0, variant="twoway", delete="permanent")
+        expect(r.has("PLAN    move-right-to"), "test setup: no move detected", r)
+        if back:
+            expect("errors=0" in r.out and s.read("R/new/a.txt") == "precious" and not (s.R / "old").exists(), "the retry should have finished the move", r)
+        else:
+            expect("errors=0" not in r.out, "no error was reported", r)
+            expect("precious" in (s.read("R/old/a.txt"), s.read("R/new/a.txt")), "the target file was deleted although the source is gone", r)
+            os.rename(s.root / "unplugged", s.L)
+            r = s.run(variant="twoway", delete="permanent")
+            expect(s.read("R/new/a.txt") == "precious" and s.read("R/old/a.txt") is None, "the next sync should finish the move", r)
+
+
 # ------------------------------------------------ dir_lock.cpp ------------------------------------------------
 @test
 def lock_taken_over_by_someone_else_is_not_deleted():
@@ -234,6 +363,24 @@ def followed_symlink_update_with_versioning_on_other_volume():
     r = s.run(variant="update", symlinks="follow", delete="versioning", versdir=v)
     expect(s.read("R/link.txt") == "new", "the file behind the link can't be updated", r)
     expect((v / "link.txt").read_text() == "old", "the old version was not archived", r)
+    expect((s.R / "link.txt").is_symlink() and s.read("R/real/real.txt") == "new", "the link was replaced instead of followed", r)
+
+
+@test
+def first_sync_to_missing_folder_without_permission_support():
+    """'Copy permissions' must be ignored for a device that has none, for the base folder as for every other item."""
+    s = Scenario("perms-remote")
+    s.write("L/sub/a.txt", "x")
+    r = s.run(right=f"remote:{s.root}/new/base", perms=1, variant="update")
+    expect("errors=0" in r.out and s.read("new/base/sub/a.txt") == "x", "the first sync failed", r)
+
+
+@test
+def first_sync_to_missing_folder_copies_permissions():
+    s = Scenario("perms-local")
+    s.write("L/a.txt", "x"); os.chmod(s.L, 0o750)
+    r = s.run(right=s.root / "new/base", perms=1, variant="update")
+    expect(s.read("new/base/a.txt") == "x" and (s.root / "new/base").stat().st_mode & 0o777 == 0o750, "base folder permissions not copied", r)
 
 
 # ------------------------------------------------ versioning.cpp ------------------------------------------------

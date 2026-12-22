@@ -645,7 +645,9 @@ void checkPathRaceCondition(const BaseFolderPair& baseFolderP, const BaseFolderP
 //--------------------- data verification -------------------------
 void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 {
-    const int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fdFile == -1 && errno == EACCES) //e.g. read-only permissions copied from source file
+        fdFile = ::open(nativeFilePath.c_str(), O_RDONLY | O_CLOEXEC); //good enough for fsync() on Linux; still prefer write access: might be needed by network file systems
     if (fdFile == -1)
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "open");
     ZEN_ON_SCOPE_EXIT(::close(fdFile));
@@ -655,8 +657,11 @@ void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 }
 
 
-void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/) //throw FileError, X
+DEFINE_NEW_FILE_ERROR(ErrorDifferentContent)
+
+void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/) //throw FileError, ErrorDifferentContent, X
 {
+    bool sameContent = false;
     try
     {
         //do like "copy /v": 1. flush target file buffers, 2. read again as usual (using OS buffers)
@@ -665,15 +670,17 @@ void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath,
             !targetPathNative.empty())
             flushFileBuffers(targetPathNative); //throw FileError
 
-        if (!filesHaveSameContent(sourcePath, targetPath, notifyUnbufferedIO)) //throw FileError, X
-            throw FileError(replaceCpy(replaceCpy(_("%x and %y have different content."),
-                                                  L"%x", L'\n' + fmtPath(AFS::getDisplayPath(sourcePath))),
-                                       L"%y", L'\n' + fmtPath(AFS::getDisplayPath(targetPath))));
+        sameContent = filesHaveSameContent(sourcePath, targetPath, notifyUnbufferedIO); //throw FileError, X
     }
     catch (const FileError& e) //add some context to error message
     {
         throw FileError(_("Data verification error:"), e.toString());
     }
+
+    if (!sameContent)
+        throw ErrorDifferentContent(_("Data verification error:"), replaceCpy(replaceCpy(_("%x and %y have different content."),
+                                                                              L"%x", L'\n' + fmtPath(AFS::getDisplayPath(sourcePath))),
+                                                                              L"%y", L'\n' + fmtPath(AFS::getDisplayPath(targetPath))));
 }
 
 //#################################################################################################################
@@ -722,6 +729,24 @@ inline
 void removeFilePlain(const AbstractPath& filePath, std::mutex& singleThread) //throw FileError
 { parallelScope([filePath] { AFS::removeFilePlain(filePath); /*throw FileError*/ }, singleThread); }
 
+//a source item is gone: was it deleted by the user (=> harmless), or did the whole base folder disappear, e.g. network drop, USB stick unplugged?
+//perf: call only after an item was found missing!
+inline
+void checkBaseFolderAvailable(const AbstractPath& baseFolderPath, std::mutex& singleThread) //throw FileError
+{
+    parallelScope([baseFolderPath]
+    {
+        bool folderEmpty = true;
+        AFS::traverseFolder(baseFolderPath, //throw FileError
+        [&](const AFS::FileInfo&    fi) { folderEmpty = false; },
+        [&](const AFS::FolderInfo&  fi) { folderEmpty = false; },
+        [&](const AFS::SymlinkInfo& si) { folderEmpty = false; });
+
+        if (folderEmpty) //most likely the mount point of a volume that is not mounted anymore
+            throw FileError(replaceCpy(_("Source folder %x not found."), L"%x", fmtPath(AFS::getDisplayPath(baseFolderPath))));
+    }, singleThread);
+}
+
 //--------------------------------------------------------------
 //ATTENTION CALLBACKS: they also run asynchronously *outside* the singleThread lock!
 //--------------------------------------------------------------
@@ -744,11 +769,12 @@ AFS::FileCopyResult copyFileTransactional(const AbstractPath& sourcePath, const 
                                           bool transactionalCopy,
                                           const std::function<void()>& onDeleteTargetFile /*throw X*/,
                                           const IoCallback& notifyUnbufferedIO /*throw X*/,
+                                          const std::function<void(const AbstractPath& filePath)>& onVerifyFile /*throw X*/, //optional
                                           std::mutex& singleThread)
 {
     return parallelScope([=]
     {
-        return AFS::copyFileTransactional(sourcePath, sourceAttr, targetPath, copyFilePermissions, transactionalCopy, onDeleteTargetFile, notifyUnbufferedIO); //throw FileError, ErrorFileLocked, X
+        return AFS::copyFileTransactional(sourcePath, sourceAttr, targetPath, copyFilePermissions, transactionalCopy, onDeleteTargetFile, notifyUnbufferedIO, onVerifyFile); //throw FileError, ErrorFileLocked, X
     }, singleThread);
 }
 
@@ -774,8 +800,8 @@ void revisionFolder(FileVersioner& versioner,
 { parallelScope([=, &versioner] { versioner.revisionFolder(folderPath, relativePath, onBeforeFileMove, onBeforeFolderMove, notifyUnbufferedIO); /*throw FileError, X*/ }, singleThread); }
 
 inline
-void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/, std::mutex& singleThread) //throw FileError, X
-{ parallelScope([=] { ::verifyFiles(sourcePath, targetPath, notifyUnbufferedIO); /*throw FileError, X*/ }, singleThread); }
+void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/, std::mutex& singleThread) //throw FileError, ErrorDifferentContent, X
+{ parallelScope([=] { ::verifyFiles(sourcePath, targetPath, notifyUnbufferedIO); /*throw FileError, ErrorDifferentContent, X*/ }, singleThread); }
 
 }
 
@@ -799,6 +825,8 @@ public:
     void removeFileWithCallback(const FileDescriptor& fileDescr, const Zstring& relPath, bool beforeOverwrite, AsyncItemStatReporter& statReporter, std::mutex& singleThread); //throw FileError, ThreadStopRequest
     void removeLinkWithCallback(const AbstractPath& linkPath,    const Zstring& relPath, bool beforeOverwrite, AsyncItemStatReporter& statReporter, std::mutex& singleThread);  //
     void removeDirWithCallback (const AbstractPath& dirPath,     const Zstring& relPath, AsyncItemStatReporter& statReporter, std::mutex& singleThread);                        //
+
+    DeletionVariant getVariant() const { return deletionVariant_; }
 
 private:
     DeletionHandler           (const DeletionHandler&) = delete;
@@ -1271,6 +1299,7 @@ private:
     AFS::FileCopyResult copyFileWithCallback(const FileDescriptor& sourceDescr,
                                              const AbstractPath& targetPath,
                                              const std::function<void()>& onDeleteTargetFile /*throw X*/, //optional!
+                                             bool keepUnverifiedTarget, //non-transactional copy only: keep target file if verification can't be completed (cancel, read error)
                                              AsyncItemStatReporter& statReporter, //ThreadStopRequest
                                              const std::wstring& statusMsg); //throw FileError, ThreadStopRequest, X
 
@@ -1506,8 +1535,16 @@ void FolderPairSyncer::executeFileMoveImpl(FilePair& fileFrom, FilePair& fileTo)
             SyncStatistics statTrg(fileTo);
             return {getCUD(statSrc) + getCUD(statTrg), statSrc.getBytesToProcess() + statTrg.getBytesToProcess()};
         };
+        //fall back requires a new copy from source: don't delete existing file if source is not available anymore!
+        const std::wstring errMsg = tryReportingError([&] //throw ThreadStopRequest
+        {
+            parallel::checkBaseFolderAvailable(fileTo.base().getAbstractPath<getOtherSide<side>>(), singleThread_); //throw FileError
+        }, acb_);
+
         const auto [itemsBefore, bytesBefore] = getStats();
         fileFrom.setMovePair(nullptr);
+        if (!errMsg.empty())
+            fileFrom.setSyncDir(SyncDirection::none); //=> parent folder won't be deleted either: see FolderPair::getSyncOperation()
         const auto [itemsAfter, bytesAfter] = getStats();
 
         //fix statistics total to match "copy + delete"
@@ -1787,6 +1824,7 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
                                                                         targetPath,
                                                                         nullptr, //onDeleteTargetFile: nothing to delete
                                                                         //if existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
+                                                                        false /*keepUnverifiedTarget*/, //nothing lost: allow for retry
                                                                         statReporter,
                                                                         statusMsg); //throw FileError, ThreadStopRequest
                 statReporter.reportDelta(1, 0);
@@ -1808,7 +1846,12 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
             catch (const FileError& e)
             {
                 bool sourceExists = true;
-                try { sourceExists = parallel::itemExists(file.getAbstractPath<sideSrc>(), singleThread_); /*throw FileError*/ }
+                try
+                {
+                    sourceExists = parallel::itemExists(file.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                    if (!sourceExists)
+                        parallel::checkBaseFolderAvailable(file.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                }
                 //abstract context => unclear which exception is more relevant/useless:
                 //e could be "item not found": doh; e2 devoid of any details after SFTP error: https://freefilesync.org/forum/viewtopic.php?t=7138#p24064
                 catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
@@ -1907,12 +1950,9 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
                 FileAttributes followedTargetAttr = file.getAttributes<sideTrg>();
                 followedTargetAttr.isFollowedSymlink = false;
 
-                if (file.isFollowedSymlink<sideTrg>())
-                    delHandlerTrg.removeLinkWithCallback(targetPathResolvedOld, file.getRelativePath<sideTrg>(),
-                                                         true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
-                else
-                    delHandlerTrg.removeFileWithCallback({targetPathResolvedOld, followedTargetAttr}, file.getRelativePath<sideTrg>(),
-                                                         true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
+                //followed symlink? => targetPathResolvedOld is a regular file, *not* a link!
+                delHandlerTrg.removeFileWithCallback({targetPathResolvedOld, followedTargetAttr}, file.getRelativePath<sideTrg>(),
+                                                     true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
 
                 //file.removeItem<sideTrg>(); -> doesn't make sense for isFollowedSymlink(); "file, sideTrg" evaluated below!
             };
@@ -1920,6 +1960,8 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
             const AFS::FileCopyResult result = copyFileWithCallback({file.getAbstractPath<sideSrc>(), file.getAttributes<sideSrc>()},
                                                                     targetPathResolvedNew,
                                                                     onDeleteTargetFile,
+                                                                    //old version might be gone for good => keep the new one; versioning OTOH: must *not* replace archived old version during retry!
+                                                                    delHandlerTrg.getVariant() != DeletionVariant::versioning /*keepUnverifiedTarget*/,
                                                                     statReporter,
                                                                     statusMsg); //throw FileError, ThreadStopRequest
             statReporter.reportDelta(1, 0);
@@ -2039,7 +2081,12 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
             catch (const FileError& e)
             {
                 bool sourceExists = true;
-                try { sourceExists = parallel::itemExists(symlink.getAbstractPath<sideSrc>(), singleThread_); /*throw FileError*/ }
+                try
+                {
+                    sourceExists = parallel::itemExists(symlink.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                    if (!sourceExists)
+                        parallel::checkBaseFolderAvailable(symlink.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                }
                 //abstract context => unclear which exception is more relevant/useless:
                 catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
 
@@ -2076,6 +2123,9 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
             reportItemInfo(txtUpdatingLink_, symlink.getAbstractPath<sideTrg>()); //throw ThreadStopRequest
 
             AsyncItemStatReporter statReporter(1, 0, acb_);
+
+            parallel::getItemType(symlink.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+            //don't delete target if source is not existing, e.g. source volume was disconnected
 
             delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
                                                  true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
@@ -2191,6 +2241,8 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
             }
             else //source deleted meanwhile...
             {
+                parallel::checkBaseFolderAvailable(folder.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+
                 reportItemInfo(txtSourceItemNotExist_, folder.getAbstractPath<sideSrc>()); //throw ThreadStopRequest
 
                 //attention when fixing statistics due to missing folder: child items may be scheduled for move, so deletion will have move-references flip back to copy + delete!
@@ -2271,6 +2323,7 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
 AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor& sourceDescr,
                                                            const AbstractPath& targetPath,
                                                            const std::function<void()>& onDeleteTargetFile /*throw X*/,
+                                                           bool keepUnverifiedTarget,
                                                            AsyncItemStatReporter& statReporter /*throw ThreadStopRequest*/,
                                                            const std::wstring& statusMsg) //throw FileError, ThreadStopRequest, X
 {
@@ -2281,41 +2334,50 @@ AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor&
     {
         PercentStatReporter percentReporter(statusMsg, sourceDescr.attr.fileSize, statReporter);
 
+        auto onVerifyFile = [&](const AbstractPath& filePath) //throw FileError, ErrorDifferentContent, ThreadStopRequest; filePath: temporary file for transactional copy, otherwise targetPath
+        {
+            std::lock_guard dummy(singleThread_); //running *outside* singleThread_ lock!
+
+            bool removeFile = filePath == targetPath && !keepUnverifiedTarget; //temporary file is cleaned up by copyFileTransactional()
+
+            ZEN_ON_SCOPE_FAIL(if (removeFile)
+                              try { parallel::removeFilePlain(filePath, singleThread_); /*throw FileError*/ }
+                                  catch (const FileError& e) { statReporter.logMessage(e.toString(), PhaseCallback::MsgType::error); /*throw ThreadStopRequest*/ });
+
+            reportItemInfo(txtVerifyingFile_, targetPath); //throw ThreadStopRequest
+
+            //callback runs *outside* singleThread_ lock! => fine
+            auto verifyCallback = [&](int64_t bytesDelta) { interruptionPoint(); }; //throw ThreadStopRequest
+
+            try
+            {
+                parallel::verifyFiles(sourcePathTmp, filePath, verifyCallback, singleThread_); //throw FileError, ErrorDifferentContent, ThreadStopRequest
+            }
+            catch (const ErrorDifferentContent&)
+            {
+                removeFile = filePath == targetPath; //never keep a corrupt file: might be considered "equal" by next comparison!
+                throw;
+            }
+        };
+
         //already existing + no onDeleteTargetFile: undefined behavior! (e.g. fail/overwrite/auto-rename)
         const AFS::FileCopyResult result = parallel::copyFileTransactional(sourcePathTmp, sourceAttr, //throw FileError, ErrorFileLocked, ThreadStopRequest, X
                                                                            targetPath,
                                                                            copyFilePermissions_,
-                                                                           failSafeFileCopy_, [&]
+                                                                           failSafeFileCopy_,
+                                                                           !onDeleteTargetFile ? nullptr : std::function<void()>([&]
         {
-            if (onDeleteTargetFile) //running *outside* singleThread_ lock! => onDeleteTargetFile-callback expects lock being held:
-            {
-                std::lock_guard dummy(singleThread_);
-                onDeleteTargetFile(); //throw X
-            }
-        },
+            //running *outside* singleThread_ lock! => onDeleteTargetFile-callback expects lock being held:
+            std::lock_guard dummy(singleThread_);
+            onDeleteTargetFile(); //throw X
+        }),
                                                                            [&](int64_t bytesDelta) //callback runs *outside* singleThread_ lock! => fine
         {
             percentReporter.updateDeltaAndStatus(bytesDelta); //throw ThreadStopRequest
             interruptionPoint(); //throw ThreadStopRequest => not reliably covered by PercentStatReporter::updateDeltaAndStatus()!
         },
+                                                                           verifyCopiedFiles_ ? std::function<void(const AbstractPath& filePath)>(onVerifyFile) : nullptr,
                                                                            singleThread_);
-
-        //#################### Verification #############################
-        if (verifyCopiedFiles_)
-        {
-            reportItemInfo(txtVerifyingFile_, targetPath); //throw ThreadStopRequest
-
-            //delete target if verification fails
-            ZEN_ON_SCOPE_FAIL(try { parallel::removeFilePlain(targetPath, singleThread_); }
-                                  catch (const FileError& e) { statReporter.logMessage(e.toString(), PhaseCallback::MsgType::error); /*throw ThreadStopRequest*/ });
-
-            //callback runs *outside* singleThread_ lock! => fine
-            auto verifyCallback = [&](int64_t bytesDelta) { interruptionPoint(); }; //throw ThreadStopRequest
-
-            parallel::verifyFiles(sourcePathTmp, targetPath, verifyCallback, singleThread_); //throw FileError, ThreadStopRequest
-        }
-        //#################### /Verification #############################
-
         return result;
     };
 
@@ -2395,10 +2457,16 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
             {
                 if (baseFolder.getFolderStatus<sideSrc>() == BaseFolderStatus::existing) //copy file permissions
                 {
-                    if (const std::optional<AbstractPath> parentPath = AFS::getParentPath(folderPath))
+                    const AbstractPath sourcePath = baseFolder.getAbstractPath<sideSrc>();
+                    const std::optional<AbstractPath> parentPath = AFS::getParentPath(folderPath);
+                    if (parentPath)
                         AFS::createFolderIfMissingRecursion(*parentPath); //throw FileError
 
-                    AFS::copyNewFolder(baseFolder.getAbstractPath<sideSrc>(), folderPath, copyFilePermissions); //throw FileError
+                    const bool copyPermissionsFp = copyFilePermissions && //copy permissions only if asked for and supported by *both* sides!
+                                                   AFS::supportPermissionCopy(sourcePath, parentPath ? *parentPath : folderPath); //throw FileError
+                    //folderPath is not yet existing => check parent folder
+
+                    AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
                 }
                 else
                     AFS::createFolderIfMissingRecursion(folderPath); //throw FileError

@@ -20,4 +20,6 @@ Example:
     FFS_DRIVER=/Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed/ffs_headless \
         ./run_sandboxed.sh /Volumes/FFSTEST/_claude-test-ffs:/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2 python3 regression_test.py
 
+A folder path `remote:<local path>` or `cloud:<local path>` is handled by a stand-in for FTP/SFTP or Google Drive (see `macos_shim/stubs.cpp`): a different device type without permissions, whose files are stored in the local folder.
+
 Not covered: GUI, FTP, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
