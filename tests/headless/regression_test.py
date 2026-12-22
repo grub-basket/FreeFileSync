@@ -587,6 +587,49 @@ def vanished_source_during_move_keeps_target_file():
             expect(s.read("R/new/a.txt") == "precious" and s.read("R/old/a.txt") is None, "the next sync should finish the move", r)
 
 
+def unsupported_move(name, *hooks, **opts):
+    """a.txt was moved on the left (FTP, SFTP, Google Drive), but the target doesn't support moving it"""
+    s = Scenario(name)
+    s.write("L/old/a.txt", "precious", now() - 5000); s.write("L/old/b.txt", "b", now() - 5000); s.write("L/new/c.txt", "c", now() - 5000)
+    s.run(left=f"remote:{s.L}", delete="permanent")
+    expect(s.read("R/old/a.txt") == "precious", "test setup: first sync failed")
+    os.rename(s.L / "old/a.txt", s.L / "new/a.txt")
+    (s.root / "unplugged").mkdir()
+    env = failing_system_call(s, """
+        static int myRename(const char* from, const char* to)
+        {
+            if (!strcmp(from, "%s")) { fprintf(stderr, "TEST move not supported\\n"); errno = EXDEV; return -1; }
+            return rename(from, to);
+        }
+        REPLACE(myRename, rename)""" % (s.R / "old/a.txt"))
+    r = s.run(*(h.format(L=s.L, aside=s.root / "unplugged") for h in hooks), env=env, left=f"remote:{s.L}", locks=0, delete="permanent", **opts)
+    expect(r.has("PLAN    move-right-to") and "TEST move not supported" in r.out, "test setup: the move should have been tried", r)
+    return s, r
+
+
+@test
+def vanished_remote_source_during_move_keeps_target_file():
+    """An empty remote folder is accepted as available, e.g. the disk behind an SFTP folder is not mounted: look for the source file itself."""
+    unplug = "hook=LOG Synchronizing::mv '{L}'/* '{aside}/'"
+    s, r = unsupported_move("source-remote-move", unplug)
+    expect("precious" in (s.read("R/old/a.txt"), s.read("R/new/a.txt")), "the target file was deleted although the source is gone", r)
+    expect("errors=1 " in r.out, "exactly one error should be reported", r)
+    for d in ("old", "new"):
+        os.rename(s.root / "unplugged" / d, s.L / d)
+    r = s.run(left=f"remote:{s.L}", delete="permanent")
+    expect(s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "the next sync should finish the move", r)
+
+    s, r = unsupported_move("source-remote-move-back", unplug, "hook=^ERROR::mv '{aside}'/* '{L}/'", onerror="retry:1")
+    expect("errors=0" in r.out and s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "the retry should have finished the move", r)
+
+
+@test
+def unsupported_move_with_existing_source_is_copy_and_delete():
+    s, r = unsupported_move("source-remote-move-ok")
+    expect("errors=0" in r.out and s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "copy + delete should have replaced the move", r)
+    expect("items=2/2 bytes=8/8" in r.out, "wrong statistics", r)
+
+
 @test
 def unreadable_source_keeps_directly_overwritten_file():
     """Without temporary file the old version is deleted first: only after the source could really be read, not just found."""

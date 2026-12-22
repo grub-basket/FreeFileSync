@@ -1561,7 +1561,8 @@ void FolderPairSyncer::executeFileMoveImpl(FilePair& fileFrom, FilePair& fileTo)
         //fall back requires a new copy from source: don't delete existing file if source is not available anymore!
         const std::wstring errMsg = tryReportingError([&] //throw ThreadStopRequest
         {
-            parallel::checkBaseFolderAvailable(fileTo.base().getAbstractPath<getOtherSide<side>>(), singleThread_); //throw FileError
+            //checkBaseFolderAvailable() is not enough: accepts an empty FTP/SFTP folder, e.g. disk not mounted on the server
+            parallel::getItemType(fileTo.getAbstractPath<getOtherSide<side>>(), singleThread_); //throw FileError
         }, acb_);
 
         const auto [itemsBefore, bytesBefore] = getStats();
