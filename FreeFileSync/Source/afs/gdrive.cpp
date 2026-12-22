@@ -3187,7 +3187,7 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
             parentId = ps.existingItemId;
         });
 
-        worker_ = InterruptibleThread([gdrivePath, modTime, fileName, asyncStreamIn = asyncStreamOut_,
+        worker_ = InterruptibleThread([gdrivePath, modTime, fileName, asyncStreamIn = asyncStreamOut_, fileIdCreated = fileIdCreated_,
                                        pFilePrint = std::move(promFilePrint),
                                        parentId   = std::move(parentId),
                                        aai        = std::move(aai),
@@ -3208,6 +3208,7 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
                     gdriveUploadFile       (fileName, parentId,              modTime, tryReadBlock, aai.access);  //throw SysError, ThreadStopRequest
                 assert(asyncStreamIn->getTotalBytesRead() == asyncStreamIn->getTotalBytesWritten());
                 //already existing: creates duplicate
+                *fileIdCreated = fileIdNew; //[!] set *before* accessGlobalFileState() which may throw: see ~OutputStreamGdrive()
 
                 //buffer new file state ASAP (don't wait GDRIVE_SYNC_INTERVAL)
                 GdriveItem newFileItem
@@ -3249,30 +3250,24 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
             asyncStreamOut_->setWriteError(std::make_exception_ptr(ThreadStopRequest()));
             worker_.join();
 
-            try //see removeFilePlain()
-            {
-                std::optional<std::string> itemId;
-                const GdrivePersistentSessions::AsyncAccessInfo aai = accessGlobalFileState(gdrivePath_.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
+            //delete by ID, *not* by path: the path may refer to a file that was created by someone else during our upload!
+            if (!fileIdCreated_->empty()) //upload is transactional: usually there is nothing to clean up
+                try
                 {
-                    const GdriveFileState::PathStatus ps = fileState.getPathStatus(gdrivePath_.itemPath, false /*followLeafShortcut*/); //throw SysError
-                    if (ps.relPath.empty())
-                        itemId = ps.existingItemId;
-                });
-                if (itemId)
-                {
-                    gdriveDeleteItem(*itemId, aai.access); //throw SysError
+                    const GdrivePersistentSessions::AsyncAccessInfo aai = accessGlobalFileState(gdrivePath_.gdriveLogin, [](GdriveFileStateAtLocation& fileState) {}); //throw SysError
+
+                    gdriveDeleteItem(*fileIdCreated_, aai.access); //throw SysError
 
                     //buffer new file state ASAP (don't wait GDRIVE_SYNC_INTERVAL)
                     accessGlobalFileState(gdrivePath_.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
                     {
-                        fileState.all().notifyItemDeleted(aai.stateDelta, *itemId);
+                        fileState.all().notifyItemDeleted(aai.stateDelta, *fileIdCreated_);
                     });
                 }
-            }
-            catch (const SysError& e)
-            {
-                logExtraError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(getGdriveDisplayPath(gdrivePath_))) + L"\n\n" + e.toString());
-            }
+                catch (const SysError& e)
+                {
+                    logExtraError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(getGdriveDisplayPath(gdrivePath_))) + L"\n\n" + e.toString());
+                }
         }
     }
 
@@ -3319,6 +3314,7 @@ private:
     const GdrivePath gdrivePath_;
     int64_t totalBytesReported_ = 0;
     std::shared_ptr<AsyncStreamBuffer> asyncStreamOut_ = std::make_shared<AsyncStreamBuffer>(GDRIVE_STREAM_BUFFER_SIZE);
+    const std::shared_ptr<std::string> fileIdCreated_ = std::make_shared<std::string>(); //written by worker thread => access only after worker_.join()! empty if no file was created
     InterruptibleThread worker_;
     std::future<AFS::FingerPrint> futFilePrint_;
 };
