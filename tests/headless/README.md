@@ -7,6 +7,7 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 - `run_sandboxed.sh <test folder>[:<another one>] <command>` runs a command that can write only below the given `_claude-test-*` folders, without network.
 - `ffstest.py` is the scenario helper, `smoke_test.py` the basic check.
 - `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
+- `lock_test.py [test name ...]` tests the directory locks (`dir_lock.cpp`) with hand-made lock files and suspended processes; takes about three minutes.
 
 Settings (environment variables):
 

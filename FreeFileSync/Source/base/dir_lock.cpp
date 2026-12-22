@@ -131,7 +131,12 @@ private:
 std::optional<SessionId> getSessionId(ProcessId processId) //throw FileError
 {
     if (::kill(processId, 0) != 0) //sig == 0: no signal sent, just existence check
-        return {};
+    {
+        if (errno == ESRCH)
+            return {};
+        if (errno != EPERM) //EPERM: process exists, but belongs to a different user, e.g. root ("sudo FreeFileSync": getLoginUser() is the same!)
+            THROW_LAST_FILE_ERROR(_("Cannot get process information."), "kill");
+    }
 
     const pid_t procSid = ::getsid(processId); //NOT to be confused with "login session", e.g. not stable on OS X!!!
     if (procSid < 0) //pids are never negative, empiric proof: https://linux.die.net/man/2/wait
