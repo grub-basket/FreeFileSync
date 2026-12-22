@@ -1038,12 +1038,43 @@ def db2_cancel_during_verify_direct_copy():
     s = Scenario("db2-verify-direct")
     reverted_change(s, megabytes=600)
     r = s.run("act=dir:r:x.bin", "cancel=LOG Verifying", verify=1, failsafe=0, delete="permanent")
+    expect(r.rc == 2, "test setup: should have been cancelled", r)
+    # the old target is gone: the complete, but unverified new one is kept (see cancelled_verify_without_failsafe_copy_keeps_a_copy)
+    expect((s.R / "x.bin").exists() and (s.R / "x.bin").stat().st_size == 600 << 20, "no complete copy left on the right", r)
+    r2 = s.run(delete="permanent")
+    expect((s.L / "x.bin").exists() and (s.R / "x.bin").exists() and not r2.plan, "both sides are the same: nothing to do", r2)
+    s.remove("R/x.bin")
+    r3 = s.run(delete="permanent")
+    expect(not (s.L / "x.bin").exists(), "a real deletion is not propagated any more", r3)
+
+
+@test
+def db2_cancel_during_verify_direct_copy_versioning():
+    """With versioning the unverified new target is removed, so nothing is left on the right."""
+    s = Scenario("db2-verify-direct-vers")
+    reverted_change(s, megabytes=600)
+    r = s.run("act=dir:r:x.bin", "cancel=LOG Verifying", verify=1, failsafe=0, delete="versioning", versdir=s.root / "V")
     source_survives_next_sync(s, r)
 
 
 @test
-def db2_failed_symlink_overwrite():
-    s = Scenario("db2-link")
+def db2_failed_direct_copy_to_the_left():
+    """The same with sides swapped."""
+    s = Scenario("db2-fail-left")
+    t = now() - 5000
+    s.write("R/x.bin", "good old version", t); s.write("R/other.txt", "o", t)
+    s.run()
+    s.write("L/x.bin", "unwanted change", t + 1000)
+    r = s.run("act=dir:l:x.bin", f"hook=PHASE 3::chmod 000 '{s.R}/x.bin'", failsafe=0, delete="permanent")
+    os.chmod(s.R / "x.bin", 0o644)
+    expect(not (s.L / "x.bin").exists(), "test setup: the overwrite should have failed after the target was deleted", r)
+    r2 = s.run(delete="permanent")
+    expect(s.read("L/x.bin") == s.read("R/x.bin") == "good old version", "the failed overwrite was taken for a deletion by the user\n" + r.out, r2)
+
+
+def changed_link(name):
+    """L/ln is in sync, then replaced on the right; the caller syncs with act=dir:r to bring back the left version"""
+    s = Scenario(name)
     t = now() - 5000
     (s.L / "ln").symlink_to("good")
     os.utime(s.L / "ln", (t, t), follow_symlinks=False)
@@ -1052,11 +1083,46 @@ def db2_failed_symlink_overwrite():
     expect((s.R / "ln").is_symlink(), "test setup")
     s.remove("R/ln")
     (s.R / "ln").symlink_to("unwanted")
-    r = s.run("act=dir:r:ln", f"hook=PHASE 3::chmod +a 'everyone deny add_file' '{s.R}'",
-              f"hook=^ERROR::chmod -N '{s.R}'", symlinks="link", delete="permanent")
+    return s
+
+
+def link_survives_next_sync(s, r):
     expect((s.L / "ln").is_symlink() and not (s.R / "ln").is_symlink(), "test setup: the overwrite should have failed after the deletion", r)
     r2 = s.run(symlinks="link", delete="permanent")
     expect((s.L / "ln").is_symlink(), "the surviving link was deleted\n" + r.out, r2)
+    expect((s.R / "ln").is_symlink() and os.readlink(s.R / "ln") == "good", "the link was not copied again", r2)
+    names = sorted(p.name for side in (s.L, s.R) for p in side.iterdir() if p.suffix != ".ffs_db")
+    expect(names == ["ln", "ln", "other.txt", "other.txt"], f"unexpected items: {names}", r2)
+
+
+@test
+def db2_failed_symlink_overwrite():
+    """Without temporary name (fail-safe copy is off) the old link is deleted first."""
+    s = changed_link("db2-link")
+    r = s.run("act=dir:r:ln", f"hook=PHASE 3::chmod +a 'everyone deny add_file' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}'", failsafe=0, symlinks="link", delete="permanent")
+    link_survives_next_sync(s, r)
+
+
+@test
+def db2_failed_symlink_creation_keeps_old_link():
+    """Fail-safe copy: the old link may only be deleted after the new one was created."""
+    s = changed_link("db2-link-keep")
+    r = s.run("act=dir:r:ln", f"hook=PHASE 3::chmod +a 'everyone deny add_file' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}'", symlinks="link", delete="permanent")
+    expect("errors=1" in r.out, "test setup: the overwrite should have failed", r)
+    expect(os.path.lexists(s.R / "ln") and os.readlink(s.R / "ln") == "unwanted", "the old link is gone although the new one was not created", r)
+
+
+@test
+def db2_symlink_overwrite_leaves_nothing_behind():
+    for opts in (dict(), dict(failsafe=0), dict(delete="versioning"), dict(perms=1)):
+        s = changed_link("db2-link-ok")
+        r = s.run("act=dir:r:ln", symlinks="link", **{"delete": "permanent", "versdir": s.root / "V", **opts})
+        expect("errors=0" in r.out and os.readlink(s.R / "ln") == "good", f"{opts}: link was not updated", r)
+        expect(not [p for p in s.R.iterdir() if "ffs_tmp" in p.name], f"{opts}: temporary item left behind", r)
+        r = s.run(symlinks="link", delete="permanent")
+        expect(not r.plan, f"{opts}: both sides should be in sync", r)
 
 
 @test

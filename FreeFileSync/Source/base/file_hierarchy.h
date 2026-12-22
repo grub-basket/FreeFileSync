@@ -370,6 +370,10 @@ public:
     virtual SyncOperation getSyncOperation() const;
     std::wstring getSyncOpConflict() const; //return conflict when determining sync direction or (still unresolved) conflict during categorization
 
+    //overwrite operation: old target was deleted, but not (yet) replaced; reset by FilePair/SymlinkPair::setSyncedTo()
+    bool isTargetDeleted() const { return targetDeleted_; }
+    void setTargetDeleted(bool deleted) { targetDeleted_ = deleted; }
+
     const ContainerObject& parent() const { return parent_; }
     /**/  ContainerObject& parent()       { return parent_; }
     const BaseFolderPair& base() const { return parent_.getBase(); }
@@ -416,6 +420,7 @@ private:
     void propagateChangedItemName(); //required after any itemName changes
 
     bool selectedForSync_ = true;
+    bool targetDeleted_ = false; //no need to know which side: also remains valid after flip()
 
     SyncDirection syncDir_ = SyncDirection::none;
     Zstringc syncDirectionConflict_; //non-empty if we have a conflict setting sync-direction
@@ -1408,6 +1413,7 @@ void FilePair::setSyncedTo(uint64_t fileSize,
 
     contentCategory_ = FileContentCategory::equal;
     categoryDescr_.clear();
+    setTargetDeleted(false);
     setSyncDir(SyncDirection::none);
 }
 
@@ -1423,6 +1429,7 @@ void SymlinkPair::setSyncedTo(time_t lastWriteTimeTrg,
 
     contentCategory_ = FileContentCategory::equal;
     categoryDescr_.clear();
+    setTargetDeleted(false);
     setSyncDir(SyncDirection::none);
 }
 
