@@ -664,13 +664,12 @@ def versioning_of_names_that_differ_in_case():
     for style in ("file", "folder", "replace"):
         s = Scenario(f"version-case-{style}")
         v = other_volume(s)
-        (v / "probe").write_text("")
-        expect((v / "PROBE").exists(), "test setup: FFS_TEST_VOL2 must be case-insensitive")
-        os.rename(v / "probe", s.root / "R/probe")
+        (VOL2 / "probe").write_text("")
+        expect((VOL2 / "PROBE").exists(), "test setup: FFS_TEST_VOL2 must be case-insensitive")
         s.write("R/a.txt", "lower"); s.write("R/A.txt", "upper")
-        expect(len(list(s.R.iterdir())) == 3, "test setup: FFS_TEST_BASE must be case-sensitive")
+        expect(len(list(s.R.iterdir())) == 2, "test setup: FFS_TEST_BASE must be case-sensitive")
         r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle=style)
-        kept = list(files(v).values()) + [c for p, c in files(s.R).items() if p != "probe"]
+        kept = list(files(v).values()) + list(files(s.R).values())
         expect({"lower", "upper"} <= set(kept), f"{style}: a version was erased, left: {kept}", r)
         if style != "replace":
             expect("errors=0" in r.out, f"{style}: should work without error", r)
