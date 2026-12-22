@@ -208,6 +208,50 @@ def read_error_protects_item_with_other_case():
 
 
 @test
+def read_error_on_right_protects_item_with_other_case():
+    """The same with sides swapped, two way: an item that can't be read on the right was not deleted there."""
+    s = Scenario("readerr-case-right")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/abc.txt", "only good copy", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run(symlinks="follow")
+    s.remove("R/abc.txt"); (s.R / "ABC.txt").symlink_to("missing-target")
+    r = s.run(symlinks="follow")
+    expect(s.read("L/abc.txt") == "only good copy", "the good copy was deleted", r)
+
+
+@test
+def read_error_protects_item_with_other_unicode_form():
+    s = Scenario("readerr-unicode")
+    (s.L / "Caf\u00e9.txt").symlink_to("missing-target")
+    s.write("R/Cafe\u0301.txt", "only good copy")
+    r = s.run(symlinks="follow", **MIRROR)
+    expect(s.read("R/Cafe\u0301.txt") == "only good copy", "the good copy was deleted", r)
+
+
+@test
+def read_error_protects_item_in_folder_with_other_case():
+    """Folder and file name differ; also a whole folder on the right is protected if its left counterpart can't be read."""
+    s = Scenario("readerr-folder-case")
+    (s.L / "Dir").mkdir()
+    (s.L / "Dir/ABC").symlink_to("missing-target"); (s.L / "Dir/SUB").symlink_to("missing-target")
+    s.write("R/dir/abc", "only good copy"); s.write("R/dir/sub/x.txt", "only good copy 2"); s.write("R/dir/extra.txt", "surplus")
+    r = s.run(symlinks="follow", **MIRROR)
+    files = sorted(v for v in s.tree("R").values() if v != "<dir>")
+    expect(files == ["only good copy", "only good copy 2"], f"wrong files left: {files}", r)
+
+
+@test
+def read_error_protects_item_from_similar_name():
+    """'ABC.txt' can't be read and 'abc.txt' is another file: it must not replace the right copy of 'ABC.txt'."""
+    s = Scenario("readerr-similar")
+    (s.L / "ABC.txt").symlink_to("missing-target"); s.write("L/abc.txt", "another file!", now())
+    s.write("R/ABC.txt", "only good copy", now() - 5000)
+    r = s.run(symlinks="follow", **MIRROR)
+    expect(s.read("R/ABC.txt") == "only good copy", "the good copy was overwritten", r)
+
+
+@test
 def read_error_protects_item_with_same_case():
     s = Scenario("readerr-same")
     (s.L / "abc.txt").symlink_to("missing-target")
