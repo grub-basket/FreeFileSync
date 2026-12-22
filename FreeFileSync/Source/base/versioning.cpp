@@ -5,6 +5,8 @@
 // *****************************************************************************
 
 #include "versioning.h"
+#include <zen/crc.h>
+#include <zen/guid.h>
 #include "parallel_scan.h"
 #include "status_handler_impl.h"
 #include "dir_exist_async.h"
@@ -99,39 +101,125 @@ AbstractPath FileVersioner::generateVersionedPath(const Zstring& relativePath) c
 
 namespace
 {
+std::optional<AFS::ItemType> tryGetItemType(const AbstractPath& itemPath)
+{
+    try { return AFS::getItemType(itemPath); } //throw FileError
+    catch (FileError&) { return std::nullopt; } //=> not yet existing or access error: let's pretend the latter doesn't happen :>
+    //AFS::getItemTypeIfExists()? too expensive, considering that "not existing" is the most common case
+}
+
+
+//replacing an old version: keep it under a temporary name until the new version is safe
+class OldVersion
+{
+public:
+    explicit OldVersion(const AbstractPath& versionPath, AFS::ItemType type) : versionPath_(versionPath), type_(type) {}
+
+    void setAside() //throw FileError
+    {
+        if (tmpPath_)
+            return;
+
+        const std::optional<AbstractPath> parentPath = AFS::getParentPath(versionPath_);
+        if (!parentPath)
+            throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(AFS::getDisplayPath(versionPath_))), L"Path is device root.");
+
+        //same naming convention as AFS::copyFileTransactional()
+        Zstring tmpName = beforeLast(AFS::getItemName(versionPath_), Zstr('.'), IfNotFoundReturn::all);
+        while (tmpName.size() > 200)
+            tmpName = getUnicodeSubstring<Zstring>(tmpName, 0 /*uniPosFirst*/, unicodeLength(tmpName) / 2 /*uniPosLast*/);
+
+        const Zstring& shortGuid = printNumber<Zstring>(Zstr("%04x"), static_cast<unsigned int>(getCrc16(generateGUID())));
+        const AbstractPath tmpPath = AFS::appendRelPath(*parentPath, tmpName + Zstr('-') + shortGuid + AFS::TEMP_FILE_ENDING);
+
+        AFS::moveAndRenameItem(versionPath_, tmpPath); //throw FileError, (ErrorMoveUnsupported)
+        tmpPath_ = tmpPath;
+    }
+
+    void restore() //noexcept
+    {
+        if (tmpPath_)
+            try
+            {
+                //[!] new version may have arrived despite the error, e.g. server response lost after renaming => don't overwrite: could be the only copy!
+                if (AFS::itemExists(versionPath_)) //throw FileError
+                    throw FileError(AFS::generateMoveErrorMsg(*tmpPath_, versionPath_),
+                                    replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(AFS::getItemName(versionPath_))));
+                AFS::moveAndRenameItem(*tmpPath_, versionPath_); //throw FileError, (ErrorMoveUnsupported)
+                tmpPath_ = std::nullopt;
+            }
+            catch (const FileError& e) { logExtraError(e.toString()); } //nothing lost: old version still available under temporary name
+    }
+
+    void remove() //noexcept
+    {
+        if (tmpPath_)
+            try
+            {
+                if (type_ == AFS::ItemType::symlink)
+                    AFS::removeSymlinkPlain(*tmpPath_); //throw FileError
+                else
+                    AFS::removeFilePlain(*tmpPath_); //throw FileError
+            }
+            catch (const FileError& e) { logExtraError(e.toString()); }
+        tmpPath_ = std::nullopt;
+    }
+
+private:
+    OldVersion           (const OldVersion&) = delete;
+    OldVersion& operator=(const OldVersion&) = delete;
+
+    const AbstractPath versionPath_;
+    const AFS::ItemType type_;
+    std::optional<AbstractPath> tmpPath_;
+};
+
+
 /*  move source to target across volumes:
     - source is expected to exist
-    - if target already exists, it is overwritten, unless it is of a different type, e.g. a directory!
+    - if target already exists, it is replaced, but only after the new item has arrived; folders are never replaced
     - target parent directories are created if missing                                 */
 template <class Function>
-void moveExistingItemToVersioning(const AbstractPath& sourcePath, const AbstractPath& targetPath, //throw FileError
-                                  Function copyNewItemPlain /*throw FileError*/)
+void moveExistingItemToVersioning(const AbstractPath& sourcePath, const AbstractPath& targetPath, //throw FileError, X
+                                  Function copyNewItem /*(const std::function<void()>& onReplaceOldVersion); throw FileError, X*/)
 {
-    //start deleting existing target as required by copyFileTransactional()/moveAndRenameItem():
-    //best amortized performance if "already existing" is the most common case
-    std::exception_ptr deletionError;
-    try { AFS::removeFilePlain(targetPath); /*throw FileError*/ }
-    catch (FileError&) { deletionError = std::current_exception(); } //probably "not existing" error, defer evaluation
-    //overwrite AFS::ItemType::folder with FILE? => highly dubious, do not allow
+    const std::optional<AFS::ItemType> targetType = tryGetItemType(targetPath);
+
+    if (targetType == AFS::ItemType::folder) //overwrite folder with FILE? => highly dubious, do not allow
+        throw FileError(AFS::generateMoveErrorMsg(sourcePath, targetPath),
+                        replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(AFS::getItemName(targetPath))));
+    if (targetType)
+    {
+        OldVersion oldVersion(targetPath, *targetType);
+        ZEN_ON_SCOPE_FAIL(oldVersion.restore()); //e.g. FileError, sync cancelled during copy
+
+        bool moved = false;
+        try
+        {
+            oldVersion.setAside();                          //throw FileError, (ErrorMoveUnsupported)
+            AFS::moveAndRenameItem(sourcePath, targetPath); //throw FileError, ErrorMoveUnsupported
+            moved = true;
+        }
+        catch (ErrorMoveUnsupported&) {}
+
+        if (!moved)
+        {
+            oldVersion.restore(); //copying may take long
+            copyNewItem([&] { oldVersion.setAside(); /*throw FileError*/ }); //throw FileError, X
+        }
+        oldVersion.remove();
+
+        if (!moved)
+            AFS::removeFilePlain(sourcePath); //throw FileError
+        return;
+    }
+
+    auto copyNewItemPlain = [&] { copyNewItem(nullptr /*onReplaceOldVersion*/); }; //throw FileError, X
 
     auto fixTargetPathIssues = [&](const FileError& prevEx) //throw FileError
     {
-        bool alreadyExisting = false;
-        try
-        {
-            AFS::getItemType(targetPath); //throw FileError
-            alreadyExisting = true;
-        }
-        catch (FileError&) {} //=> not yet existing (=> fine, no path issue) or access error:
-        //- let's pretend it doesn't happen :> if it does, worst case: the retry fails with (useless) already existing error
-        //- AFS::itemExists()? too expensive, considering that "already existing" is the most common case
-
-        if (alreadyExisting)
-        {
-            if (deletionError)
-                std::rethrow_exception(deletionError);
+        if (tryGetItemType(targetPath)) //worst case for access error: the retry fails with (useless) already existing error
             throw prevEx; //yes, slicing, but not relevant here
-        }
 
         //parent folder missing  => create + retry
         //parent folder existing => maybe created shortly after move attempt by parallel thread! => retry
@@ -224,15 +312,15 @@ void FileVersioner::revisionFileImpl(const FileDescriptor& fileDescr, const Zstr
     if (onBeforeMove)
         onBeforeMove(AFS::getDisplayPath(filePath), AFS::getDisplayPath(targetPath));
 
-    moveExistingItemToVersioning(filePath, targetPath, [&] //throw FileError
+    moveExistingItemToVersioning(filePath, targetPath, [&](const std::function<void()>& onReplaceOldVersion) //throw FileError, X
     {
-        //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
-        //=> not expected, but possible if target deletion failed
         //already existing + no onDeleteTargetFile: undefined behavior! (e.g. fail/overwrite/auto-rename)
         /*const AFS::FileCopyResult result =*/ AFS::copyFileTransactional(filePath, fileAttr, targetPath, //throw FileError, ErrorFileLocked, X
                                                                           false, //copyFilePermissions
-                                                                          false,  //transactionalCopy: not needed for versioning! partial copy will be overwritten next time
-                                                                          nullptr /*onDeleteTargetFile*/, notifyUnbufferedIO);
+                                                                          //new version: transactionalCopy not needed! partial copy will be overwritten next time
+                                                                          //replacing an old version: don't touch it before copy is complete
+                                                                          static_cast<bool>(onReplaceOldVersion),
+                                                                          onReplaceOldVersion, notifyUnbufferedIO);
         //result.errorModTime? => irrelevant for versioning!
     });
 }
@@ -257,7 +345,13 @@ void FileVersioner::revisionSymlinkImpl(const AbstractPath& linkPath, const Zstr
     if (onBeforeMove)
         onBeforeMove(AFS::getDisplayPath(linkPath), AFS::getDisplayPath(targetPath));
 
-    moveExistingItemToVersioning(linkPath, targetPath, [&] { AFS::copySymlink(linkPath, targetPath, false /*copy filesystem permissions*/); }); //throw FileError
+    moveExistingItemToVersioning(linkPath, targetPath, [&](const std::function<void()>& onReplaceOldVersion) //throw FileError
+    {
+        if (onReplaceOldVersion)
+            onReplaceOldVersion(); //throw FileError
+
+        AFS::copySymlink(linkPath, targetPath, false /*copy filesystem permissions*/); //throw FileError
+    });
 }
 
 

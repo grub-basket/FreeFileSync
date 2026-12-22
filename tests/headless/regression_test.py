@@ -303,6 +303,80 @@ def files(folder):
     return {str(p.relative_to(folder)): p.read_text(errors="replace") for p in sorted(folder.rglob("*")) if p.is_file()}
 
 
+def locked_source(s, versdir, **opts):
+    """archive the item in R/sub (style Replace), but make taking it out of its folder fail"""
+    (s.L / "sub").mkdir()
+    os.chmod(s.R / "sub", 0o555)
+    try:
+        return s.run(variant="mirror", delete="versioning", versdir=versdir, versstyle="replace", **opts)
+    finally:
+        os.chmod(s.R / "sub", 0o755)
+
+
+@test
+def failed_archive_keeps_previous_version():
+    """Same volume: if the new version can't be moved to the versioning folder, the previous one must stay."""
+    s = Scenario("version-fail")
+    s.write("V/sub/a.txt", "version 1"); s.write("R/sub/a.txt", "version 2")
+    r = locked_source(s, s.root / "V")
+    expect(s.read("R/sub/a.txt") == "version 2" and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    expect(files(s.root / "V") == {"sub/a.txt": "version 1"}, f"the previous version is gone: {files(s.root / 'V')}", r)
+
+
+@test
+def failed_archive_keeps_previous_version_symlink():
+    s = Scenario("version-fail-link")
+    for d, target in (("V", "version 1"), ("R", "version 2")):
+        (s.root / d / "sub").mkdir(parents=True); (s.root / d / "sub/link").symlink_to(target)
+    r = locked_source(s, s.root / "V", symlinks="link")
+    expect(os.readlink(s.R / "sub/link") == "version 2" and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    left = {p.name: os.readlink(p) for p in (s.root / "V/sub").iterdir()}
+    expect(left == {"link": "version 1"}, f"the previous version is gone: {left}", r)
+
+
+@test
+def failed_archive_keeps_previous_version_other_volume():
+    s = Scenario("version-fail-vol")
+    v = other_volume(s)
+    (v / "a.txt").write_text("version 1")
+    os.chmod(s.write("R/a.txt", "version 2"), 0)
+    r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle="replace")
+    expect((s.R / "a.txt").exists() and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    expect(files(v) == {"a.txt": "version 1"}, f"the previous version is gone: {files(v)}", r)
+
+
+@test
+def versioning_replaces_previous_version():
+    """Style Replace, files and symlinks, same and other volume: new version arrives, nothing else is left behind."""
+    s = Scenario("version-replace-all")
+    for v in (s.root / "V", other_volume(s)):
+        (v / "sub").mkdir(parents=True)
+        (v / "sub/a.txt").write_text("version 1"); (v / "sub/link").symlink_to("target 1")
+        s.write("R/sub/a.txt", "version 2"); (s.R / "sub/link").symlink_to("target 2")
+        r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle="replace", symlinks="link")
+        expect(s.tree("R") == {} and "errors=0" in r.out, "source not archived", r)
+        expect(sorted(p.name for p in (v / "sub").iterdir()) == ["a.txt", "link"], "unexpected items", r)
+        expect((v / "sub/a.txt").read_text() == "version 2" and os.readlink(v / "sub/link") == "target 2", "wrong version", r)
+
+
+@test
+def versioning_never_replaces_a_folder():
+    s = Scenario("version-folder")
+    s.write("V/a.txt/inner.txt", "keep"); s.write("R/a.txt", "file")
+    r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect(files(s.root / "V") == {"a.txt/inner.txt": "keep"} and s.read("R/a.txt") == "file" and "errors=1" in r.out, "should be an error", r)
+
+
+@test
+def cancelled_archive_same_volume():
+    s = Scenario("version-cancel-same")
+    s.write("V/a.txt", "version 1"); s.write("R/a.txt", "version 2")
+    r = s.run("cancel=LOG Moving file", variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
+    state = (files(s.root / "V"), s.read("R/a.txt"))
+    expect(state in (({"a.txt": "version 1"}, "version 2"), ({"a.txt": "version 2"}, None)), f"unexpected state: {state}", r)
+
+
 @test
 def version_count_limit():
     """The limit counts the versions of one file; a folder that is named like a time stamp doesn't change that."""
