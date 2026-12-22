@@ -539,6 +539,10 @@ public:
             throw SysError(formatSystemError("curl_easy_perform", formatCurlStatusCode(rcPerf), errorMsg));
         }
 
+        for (const std::string_view line : splitFtpResponse(headerData))
+            if (startsWith(line, "220 (vsFTPd ")) //welcome message (only available when libcurl creates a new connection)
+                isVsftpd_ = true;
+
         lastSuccessfulUseTime_ = std::chrono::steady_clock::now();
         return headerData;
     }
@@ -661,6 +665,12 @@ public:
 
         initUtf8(); //vsFTPd (ftp.sunet.se): supports UTF8 via "OPTS UTF8 ON", even if "UTF8" is missing from "FEAT"
         return socketUsesUtf8_;
+    }
+
+    bool isVsftpd() //throw SysError
+    {
+        initUtf8(); //throw SysError, SysErrorFtpProtocol; make sure we're connected: getFeatureSupport() might have used globalServerFeatures_ only!
+        return isVsftpd_; //false negatives possible: welcome message can be customized
     }
 
     bool isHealthy() const
@@ -933,6 +943,7 @@ private:
     curl_socket_t binaryEnabledSocket_ = CURL_SOCKET_BAD;
 
     bool socketUsesUtf8_ = false;
+    bool isVsftpd_ = false;
 
     ServerEncoding encoding_ = ServerEncoding::unknown;
 
@@ -1269,6 +1280,10 @@ public:
             }
             //else: use "LIST" + CURLFTPMETHOD_SINGLECWD
             //caveat: let's better not use LIST parameters: https://cr.yp.to/ftp/list.html
+            else if (session.isVsftpd()) //throw SysError
+                //exception: vsFTPd supports "-a", but hides names starting with '.' by default (force_dot_files=NO)
+                //=> would be considered deleted during next sync!
+                options.emplace_back(CURLOPT_CUSTOMREQUEST, "LIST -a");
 
             session.perform(dirPath, true /*isDir*/, pathMethod, options, true /*requireUtf8*/); //throw SysError, SysErrorPassword, SysErrorFtpProtocol
 
