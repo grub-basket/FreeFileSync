@@ -60,10 +60,12 @@ void zen::moveToRecycleBin(const Zstring& itemPath)
 }
 
 //--- afs/concrete.cpp: native paths only ---
+#ifndef ZEN_TEST_OWN_CONCRETE_AFS //e.g. gdrive_test.cpp has its own
 void fff::initAfs(const AfsConfig&) {}
 void fff::teardownAfs() {}
 AbstractPath fff::getNullPath() { return createItemPathNativeNoFormatting(Zstring()); }
 AbstractPath fff::createAbstractPath(const Zstring& phrase) { return createItemPathNative(phrase); }
+#endif
 
 //--- base/icon_loader.cpp: declarations come from macos_shim/icon_loader_stub.h ---
 #include "icon_loader_stub.h"

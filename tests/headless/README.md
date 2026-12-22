@@ -20,4 +20,8 @@ Example:
     FFS_DRIVER=/Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed/ffs_headless \
         ./run_sandboxed.sh /Volumes/FFSTEST/_claude-test-ffs:/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2 python3 regression_test.py
 
-Not covered: GUI, FTP, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
+Google Drive: `gdrive_test.cpp` runs the real `afs/gdrive.cpp` and the real engine against a fake Drive inside the process (no network, no account).
+Build it with `build_gdrive_test.sh <output dir>`, run it with `FFS_TEST_BASE=<test folder> run_gdrive_test.sh <output dir>/gdrive_test [test name ...]`.
+The fake follows Google's documentation. It can't show how the real service behaves.
+
+Not covered: GUI, FTP, SFTP, the real Google Drive service, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
