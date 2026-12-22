@@ -729,6 +729,24 @@ inline
 void removeFilePlain(const AbstractPath& filePath, std::mutex& singleThread) //throw FileError
 { parallelScope([filePath] { AFS::removeFilePlain(filePath); /*throw FileError*/ }, singleThread); }
 
+//a source item is gone: was it deleted by the user (=> harmless), or did the whole base folder disappear, e.g. network drop, USB stick unplugged?
+//perf: call only after an item was found missing!
+inline
+void checkBaseFolderAvailable(const AbstractPath& baseFolderPath, std::mutex& singleThread) //throw FileError
+{
+    parallelScope([baseFolderPath]
+    {
+        bool folderEmpty = true;
+        AFS::traverseFolder(baseFolderPath, //throw FileError
+        [&](const AFS::FileInfo&    fi) { folderEmpty = false; },
+        [&](const AFS::FolderInfo&  fi) { folderEmpty = false; },
+        [&](const AFS::SymlinkInfo& si) { folderEmpty = false; });
+
+        if (folderEmpty) //most likely the mount point of a volume that is not mounted anymore
+            throw FileError(replaceCpy(_("Source folder %x not found."), L"%x", fmtPath(AFS::getDisplayPath(baseFolderPath))));
+    }, singleThread);
+}
+
 //--------------------------------------------------------------
 //ATTENTION CALLBACKS: they also run asynchronously *outside* the singleThread lock!
 //--------------------------------------------------------------
@@ -1517,8 +1535,16 @@ void FolderPairSyncer::executeFileMoveImpl(FilePair& fileFrom, FilePair& fileTo)
             SyncStatistics statTrg(fileTo);
             return {getCUD(statSrc) + getCUD(statTrg), statSrc.getBytesToProcess() + statTrg.getBytesToProcess()};
         };
+        //fall back requires a new copy from source: don't delete existing file if source is not available anymore!
+        const std::wstring errMsg = tryReportingError([&] //throw ThreadStopRequest
+        {
+            parallel::checkBaseFolderAvailable(fileTo.base().getAbstractPath<getOtherSide<side>>(), singleThread_); //throw FileError
+        }, acb_);
+
         const auto [itemsBefore, bytesBefore] = getStats();
         fileFrom.setMovePair(nullptr);
+        if (!errMsg.empty())
+            fileFrom.setSyncDir(SyncDirection::none); //=> parent folder won't be deleted either: see FolderPair::getSyncOperation()
         const auto [itemsAfter, bytesAfter] = getStats();
 
         //fix statistics total to match "copy + delete"
@@ -1820,7 +1846,12 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
             catch (const FileError& e)
             {
                 bool sourceExists = true;
-                try { sourceExists = parallel::itemExists(file.getAbstractPath<sideSrc>(), singleThread_); /*throw FileError*/ }
+                try
+                {
+                    sourceExists = parallel::itemExists(file.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                    if (!sourceExists)
+                        parallel::checkBaseFolderAvailable(file.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                }
                 //abstract context => unclear which exception is more relevant/useless:
                 //e could be "item not found": doh; e2 devoid of any details after SFTP error: https://freefilesync.org/forum/viewtopic.php?t=7138#p24064
                 catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
@@ -2050,7 +2081,12 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
             catch (const FileError& e)
             {
                 bool sourceExists = true;
-                try { sourceExists = parallel::itemExists(symlink.getAbstractPath<sideSrc>(), singleThread_); /*throw FileError*/ }
+                try
+                {
+                    sourceExists = parallel::itemExists(symlink.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                    if (!sourceExists)
+                        parallel::checkBaseFolderAvailable(symlink.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+                }
                 //abstract context => unclear which exception is more relevant/useless:
                 catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
 
@@ -2087,6 +2123,9 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
             reportItemInfo(txtUpdatingLink_, symlink.getAbstractPath<sideTrg>()); //throw ThreadStopRequest
 
             AsyncItemStatReporter statReporter(1, 0, acb_);
+
+            parallel::getItemType(symlink.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+            //don't delete target if source is not existing, e.g. source volume was disconnected
 
             delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
                                                  true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
@@ -2202,6 +2241,8 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
             }
             else //source deleted meanwhile...
             {
+                parallel::checkBaseFolderAvailable(folder.base().getAbstractPath<sideSrc>(), singleThread_); //throw FileError
+
                 reportItemInfo(txtSourceItemNotExist_, folder.getAbstractPath<sideSrc>()); //throw ThreadStopRequest
 
                 //attention when fixing statistics due to missing folder: child items may be scheduled for move, so deletion will have move-references flip back to copy + delete!
@@ -2323,14 +2364,13 @@ AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor&
         const AFS::FileCopyResult result = parallel::copyFileTransactional(sourcePathTmp, sourceAttr, //throw FileError, ErrorFileLocked, ThreadStopRequest, X
                                                                            targetPath,
                                                                            copyFilePermissions_,
-                                                                           failSafeFileCopy_, [&]
+                                                                           failSafeFileCopy_,
+                                                                           !onDeleteTargetFile ? nullptr : std::function<void()>([&]
         {
-            if (onDeleteTargetFile) //running *outside* singleThread_ lock! => onDeleteTargetFile-callback expects lock being held:
-            {
-                std::lock_guard dummy(singleThread_);
-                onDeleteTargetFile(); //throw X
-            }
-        },
+            //running *outside* singleThread_ lock! => onDeleteTargetFile-callback expects lock being held:
+            std::lock_guard dummy(singleThread_);
+            onDeleteTargetFile(); //throw X
+        }),
                                                                            [&](int64_t bytesDelta) //callback runs *outside* singleThread_ lock! => fine
         {
             percentReporter.updateDeltaAndStatus(bytesDelta); //throw ThreadStopRequest

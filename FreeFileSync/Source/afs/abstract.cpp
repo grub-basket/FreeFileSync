@@ -239,7 +239,10 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
                 -> allow for true delete before copy to handle low disk space problems
                 -> higher performance on unbuffered drives (e.g. USB-sticks)                     */
         if (onDeleteTargetFile)
-            onDeleteTargetFile();
+        {
+            getItemType(sourcePath); //throw FileError; at least make sure source is existing before target is gone, e.g. source volume was disconnected
+            onDeleteTargetFile(); //throw X
+        }
 
         const FileCopyResult result = copyFilePlain(targetPath); //throw FileError, ErrorFileLocked
 
