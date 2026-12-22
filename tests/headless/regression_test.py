@@ -4,6 +4,8 @@ Usage (inside run_sandboxed.sh, see README.md):   python3 regression_test.py [te
     FFS_DRIVER=<path>    engine build to test
     FFS_TEST_VOL2=<dir>  folder on another volume, for the cross-volume cases
 """
+import csv
+import io
 import os
 import subprocess
 import sys
@@ -342,6 +344,18 @@ def format_time_keeps_utc_components():
         if rc:
             bad[tz] = out.strip()
     expect(not bad, "wrong time stamps: " + "\n".join(f"{k}: {v}" for k, v in bad.items()))
+
+
+@test
+def csv_export_quotes_special_characters():
+    s = Scenario("csv")
+    (s.root / "csv_extract.inc").write_text(cut("FreeFileSync/Source/ui/main_dlg.cpp", "auto fmtValue = [&]", "//generate header"))
+    exe = compile_test(s, "csv_test")
+    for sep in ",;":
+        row = ["plain", 'a",b.txt', 'say "hi".txt', "line\nbreak.txt", "cr\rx", '"', "a,b;c", ""]
+        rc, out = run_exe(s, exe, sep, *row)
+        got = list(csv.reader(io.StringIO(out, newline=""), delimiter=sep))
+        expect(got == [row], f"read back: {got}")
 
 
 def main():

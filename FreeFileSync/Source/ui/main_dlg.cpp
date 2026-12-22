@@ -6293,8 +6293,8 @@ void MainDialog::onMenuExportFileList(wxCommandEvent& event)
     {
         std::string&& tmp = utfTo<std::string>(val);
 
-        if (contains(tmp, CSV_SEP))
-            return '"' + tmp + '"';
+        if (contains(tmp, CSV_SEP) || contains(tmp, '"') || contains(tmp, '\n') || contains(tmp, '\r'))
+            return '"' + replaceCpy(tmp, '"', "\"\"") + '"';
         else
             return std::move(tmp);
     };
