@@ -224,6 +224,60 @@ def read_error_on_right_protects_item_with_other_case():
     expect(s.read("L/abc.txt") == "only good copy", "the good copy was deleted", r)
 
 
+def deleted_folder_with_unreadable_item(folder, side="R", **opts):
+    """<folder> was in sync, then an item on <side> becomes a broken link and the other side's "F" is deleted"""
+    other = "L" if side == "R" else "R"
+    s = Scenario(f"readerr-parent-{side}")
+    for f in ("F/a.txt", f"{folder}/item.txt", f"{folder}/b.txt", "keep.txt"):
+        s.write("L/" + f, "x", now() - 1000)
+    s.run(symlinks="follow", **opts)
+    s.remove(f"{side}/{folder}/item.txt"); (s.root / side / folder / "item.txt").symlink_to("missing-target")
+    s.remove(f"{other}/F")
+    for n in range(2): #second run: folder must not be deleted after its other items are gone
+        r = s.run(symlinks="follow", **opts)
+        expect((s.root / side / folder / "item.txt").is_symlink(), f"run {n + 1}: unreadable item was deleted together with its folder", r)
+        expect("errors=0" not in r.out, "test setup: item should not be readable", r)
+        expect(not (s.root / side / "F/a.txt").exists() and not (s.root / side / folder / "b.txt").exists(), "the other items should be deleted", r)
+        expect(not (s.root / other / "F").exists(), "the deleted folder came back", r)
+
+
+@test
+def read_error_protects_parent_folder_twoway():
+    """An item that can't be read was never compared => don't delete it by deleting its folder."""
+    for side in "RL":
+        deleted_folder_with_unreadable_item("F", side)
+
+
+@test
+def read_error_protects_parent_folder_twoway_nested():
+    for side in "RL":
+        deleted_folder_with_unreadable_item("F/sub/deep", side)
+
+
+@test
+def read_error_protects_parent_folder_mirror():
+    for folder in ("F", "F/sub/deep"):
+        deleted_folder_with_unreadable_item(folder, **MIRROR)
+
+
+@test
+def read_error_does_not_block_new_folder():
+    """One unreadable item in a new folder: all others are copied nevertheless."""
+    for side, opts in (("L", {}), ("R", {}), ("L", MIRROR)):
+        other = "L" if side == "R" else "R"
+        s = Scenario("readerr-new-folder")
+        s.write(f"{side}/new/a.txt", "a", now() - 1000); s.write(f"{side}/new/sub/b.txt", "b", now() - 1000)
+        (s.root / side / "new/link").symlink_to("missing-target"); (s.root / side / "new/sub/link").symlink_to("missing-target")
+        r = s.run(symlinks="follow", **opts)
+        expect(s.read(f"{other}/new/a.txt") == "a" and s.read(f"{other}/new/sub/b.txt") == "b", "readable items were not copied", r)
+        expect((s.root / side / "new/link").is_symlink() and not os.path.lexists(s.root / other / "new/link"), "unexpected change of the link", r)
+        #folder exists on both sides now => sync normally
+        s.remove(f"{side}/new/a.txt")
+        s.write(f"{side}/new/c.txt", "c")
+        r = s.run(symlinks="follow", delete="permanent", **{k: v for k, v in opts.items() if k != "delete"})
+        expect(not (s.root / other / "new/a.txt").exists() and s.read(f"{other}/new/c.txt") == "c", "folder on both sides should sync normally", r)
+
+
 @test
 def read_error_protects_item_with_other_unicode_form():
     s = Scenario("readerr-unicode")

@@ -690,11 +690,13 @@ public:
     static void execute(const FolderContainer& lhs, const FolderContainer& rhs,
                         const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
                         const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
+                        const std::unordered_map<Zstring, Zstringc>& failedItemReadsL, //subset of errorsByRelPathL/R:
+                        const std::unordered_map<Zstring, Zstringc>& failedItemReadsR, //items missing in lhs/rhs
                         ContainerObject& output,
                         std::vector<FilePair*>& undefinedFilesOut,
                         std::vector<SymlinkPair*>& undefinedSymlinksOut)
     {
-        MergeSides inst(errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut);
+        MergeSides inst(errorsByRelPathL, errorsByRelPathR, failedItemReadsL, failedItemReadsR, undefinedFilesOut, undefinedSymlinksOut);
 
         const Zstringc* errorMsg = nullptr;
         if (auto it = errorsByRelPathL.find(Zstring()); //empty path if read-error for whole base directory
@@ -710,10 +712,14 @@ public:
 private:
     MergeSides(const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL,
                const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
+               const std::unordered_map<Zstring, Zstringc>& failedItemReadsL,
+               const std::unordered_map<Zstring, Zstringc>& failedItemReadsR,
                std::vector<FilePair*>& undefinedFilesOut,
                std::vector<SymlinkPair*>& undefinedSymlinksOut) :
         errorsByCanonicalPathL_(getErrorsByCanonicalPath(errorsByRelPathL)),
         errorsByCanonicalPathR_(getErrorsByCanonicalPath(errorsByRelPathR)),
+        errorsByCanonicalParentPathL_(getErrorsByCanonicalParentPath(failedItemReadsL)),
+        errorsByCanonicalParentPathR_(getErrorsByCanonicalParentPath(failedItemReadsR)),
         undefinedFiles_(undefinedFilesOut),
         undefinedSymlinks_(undefinedSymlinksOut) {}
 
@@ -723,6 +729,15 @@ private:
         for (const auto& [relPath, errorMsg] : errorsByRelPath)
             if (!relPath.empty()) //read-error for whole base directory: see execute()
                 output.emplace(getCanonicalRelPath(relPath), errorMsg);
+        return output;
+    }
+
+    static std::unordered_map<Zstring, Zstringc> getErrorsByCanonicalParentPath(const std::unordered_map<Zstring, Zstringc>& failedItemReads)
+    {
+        std::unordered_map<Zstring, Zstringc> output;
+        for (const auto& [relPath, errorMsg] : failedItemReads)
+            if (contains(relPath, FILE_NAME_SEPARATOR)) //else: item of base folder
+                output.emplace(getCanonicalRelPath(beforeLast(relPath, FILE_NAME_SEPARATOR, IfNotFoundReturn::none)), errorMsg);
         return output;
     }
 
@@ -736,8 +751,13 @@ private:
 
     const Zstringc* checkFailedRead(FileSystemObject& fsObj, const Zstringc* errorMsg);
 
+    template <SelectSide side>
+    void checkFailedChildRead(FolderPair& folder);
+
     const std::unordered_map<Zstring, Zstringc> errorsByCanonicalPathL_; //see getCanonicalRelPath()
     const std::unordered_map<Zstring, Zstringc> errorsByCanonicalPathR_; //
+    const std::unordered_map<Zstring, Zstringc> errorsByCanonicalParentPathL_; //folders having child items that failed to read
+    const std::unordered_map<Zstring, Zstringc> errorsByCanonicalParentPathR_; //
     std::vector<FilePair*>& undefinedFiles_;
     std::vector<SymlinkPair*>& undefinedSymlinks_;
 };
@@ -775,6 +795,22 @@ const Zstringc* MergeSides::checkFailedRead(FileSystemObject& fsObj, const Zstri
         return errorMsgNew;
 
     return checkFailedRead<SelectSide::right>(fsObj, errorMsg);
+}
+
+
+/* folder exists on one side only and contains an item that failed to read (=> item is not part of comparison result)
+    => don't delete the folder, or the item is lost without ever having been compared!
+    - other child items are not affected: parent folder is still created if needed, see FolderPair::getSyncOperation()
+    - parent folders are not deleted either, see FolderPair::getSyncOperation()                                         */
+template <SelectSide side> inline
+void MergeSides::checkFailedChildRead(FolderPair& folder)
+{
+    const std::unordered_map<Zstring, Zstringc>& errorsByCanonicalParentPath = selectParam<side>(errorsByCanonicalParentPathL_, errorsByCanonicalParentPathR_);
+
+    if (!errorsByCanonicalParentPath.empty()) //only pay for relPath construction when needed
+        if (const auto it = errorsByCanonicalParentPath.find(getCanonicalRelPath(folder.getRelativePath<side>()));
+            it != errorsByCanonicalParentPath.end())
+            checkFailedRead<side>(folder, &it->second);
 }
 
 
@@ -816,6 +852,8 @@ void MergeSides::fillOneSide(const FolderContainer& folderCont, const Zstringc* 
     {
         FolderPair& newFolder = output.addFolder<side>(folderName, attrib.first);
         const Zstringc* errorMsgNew = checkFailedRead<side>(newFolder, errorMsg);
+        if (!errorMsgNew)
+            checkFailedChildRead<side>(newFolder);
         fillOneSide<side>(attrib.second, errorMsgNew, newFolder); //recurse
     });
 }
@@ -952,12 +990,16 @@ void MergeSides::mergeFolders(const FolderContainer& lhs, const FolderContainer&
     {
         FolderPair& newFolder = output.addFolder<SelectSide::left>(dirLeft.first, dirLeft.second.first);
         const Zstringc* errorMsgNew = checkFailedRead(newFolder, conflictMsg ? conflictMsg : errorMsg);
+        if (!errorMsgNew)
+            this->checkFailedChildRead<SelectSide::left>(newFolder);
         this->fillOneSide<SelectSide::left>(dirLeft.second.second, errorMsgNew, newFolder); //recurse
     },
                  [&](const FolderData& dirRight, const Zstringc* conflictMsg)
     {
         FolderPair& newFolder = output.addFolder<SelectSide::right>(dirRight.first, dirRight.second.first);
         const Zstringc* errorMsgNew = checkFailedRead(newFolder, conflictMsg ? conflictMsg : errorMsg);
+        if (!errorMsgNew)
+            this->checkFailedChildRead<SelectSide::right>(newFolder);
         this->fillOneSide<SelectSide::right>(dirRight.second.second, errorMsgNew, newFolder); //recurse
     },
                  [&](const FolderData& dirLeft, const FolderData& dirRight)
@@ -1011,6 +1053,8 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
 
     std::unordered_map<Zstring, Zstringc> failedReadsL; //base-relative paths or empty if read-error for whole base directory
     std::unordered_map<Zstring, Zstringc> failedReadsR; //
+    std::unordered_map<Zstring, Zstringc> failedItemReadsL; //subset of failedReadsL/R: items missing in folderContL/R
+    std::unordered_map<Zstring, Zstringc> failedItemReadsR; //
     const FolderContainer* folderContL = nullptr;
     const FolderContainer* folderContR = nullptr;
 
@@ -1030,7 +1074,9 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
     }
     else
     {
-        auto evalBuffer = [&](const AbstractPath& folderPath, const FolderContainer*& folderCont, std::unordered_map<Zstring, Zstringc>& failedReads)
+        auto evalBuffer = [&](const AbstractPath& folderPath, const FolderContainer*& folderCont,
+                              std::unordered_map<Zstring, Zstringc>& failedReads,
+                              std::unordered_map<Zstring, Zstringc>& failedItemReads)
         {
             auto it = folderBuffer_.find({folderPath, fpCfg.filter.nameFilter, fpCfg.handleSymlinks});
             if (it != folderBuffer_.end())
@@ -1042,6 +1088,7 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
                 //=> minor pessimization for "excludeFilterFailedRead" which needlessly excludes parent folders, too
                 failedReads = dirVal.failedFolderReads; //failedReads.insert(dirVal.failedFolderReads.begin(), dirVal.failedFolderReads.end());
                 failedReads.insert(dirVal.failedItemReads.begin(), dirVal.failedItemReads.end());
+                failedItemReads = dirVal.failedItemReads;
 
                 assert(getBaseFolderStatus(folderPath) == BaseFolderStatus::existing);
                 folderCont = &dirVal.folderCont;
@@ -1052,8 +1099,8 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
                 folderCont = &empty;
             }
         };
-        evalBuffer(fp.folderPathLeft,  folderContL, failedReadsL);
-        evalBuffer(fp.folderPathRight, folderContR, failedReadsR);
+        evalBuffer(fp.folderPathLeft,  folderContL, failedReadsL, failedItemReadsL);
+        evalBuffer(fp.folderPathRight, folderContR, failedReadsR, failedItemReadsR);
     }
 
 
@@ -1103,7 +1150,7 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
                                                                      fileTimeTolerance_,
                                                                      fpCfg.ignoreTimeShiftMinutes);
     //PERF_START;
-    MergeSides::execute(*folderContL, *folderContR, failedReadsL, failedReadsR,
+    MergeSides::execute(*folderContL, *folderContR, failedReadsL, failedReadsR, failedItemReadsL, failedItemReadsR,
                         output.ref(), undefinedFiles, undefinedSymlinks);
     //PERF_STOP;
 
