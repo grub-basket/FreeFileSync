@@ -1422,10 +1422,12 @@ private:
         std::optional<int> fileOwnerGroupCount; //caveat: differentiate per item type: see alternative formats!
         std::optional<int> linkOwnerGroupCount; //
 
-        std::vector<FtpItem> output;
+        std::vector<std::pair<FtpItem, std::string_view /*blanks before name*/>> items;
 
         for (const std::string_view line : std::span(it, lines.end()))
         {
+            std::string_view nameBlanks;
+
             auto& ownerGroupCount = [&] -> std::optional<int>&
             {
                 assert(!line.empty()); //see splitFtpResponse()
@@ -1446,7 +1448,7 @@ private:
                 for (int i = 3; i-- > 0;)
                     try
                     {
-                        parseUnixLine(line, utcTimeNow, utcCurrentYear, i /*ownerGroupCount*/, session); //throw SysError
+                        parseUnixLine(line, utcTimeNow, utcCurrentYear, i /*ownerGroupCount*/, session, nameBlanks); //throw SysError
                         return i;
                     }
                     catch (const SysError& e)
@@ -1457,16 +1459,32 @@ private:
                 throw* firstError; //most likely the relevant one: https://freefilesync.org/forum/viewtopic.php?t=10798
             }();
 
-            const FtpItem item = parseUnixLine(line, utcTimeNow, utcCurrentYear, *ownerGroupCount, session); //throw SysError
-            if (item.itemName != Zstr(".") &&
+            FtpItem item = parseUnixLine(line, utcTimeNow, utcCurrentYear, *ownerGroupCount, session, nameBlanks); //throw SysError
+            items.emplace_back(std::move(item), nameBlanks);
+        }
+
+        //item names can start with blanks! "ls -l" uses a single separator, but what about other servers?
+        //=> the smallest number of blanks (including "." and ".." if available) is the separator, the rest belongs to the name
+        size_t separatorLen = std::string_view::npos;
+        for (const auto& [item, nameBlanks] : items)
+            separatorLen = std::min(separatorLen, nameBlanks.size());
+
+        std::vector<FtpItem> output;
+        for (auto& [item, nameBlanks] : items)
+        {
+            if (nameBlanks.size() > separatorLen)
+                item.itemName = Zstring(nameBlanks.substr(separatorLen)) + item.itemName;
+
+            if (item.itemName != Zstr(".") && //sometimes returned, e.g. by freefilesync.org
                 item.itemName != Zstr(".."))
-                output.push_back(item);
+                output.push_back(std::move(item));
         }
 
         return output;
     }
 
-    static FtpItem parseUnixLine(const std::string_view rawLine, time_t utcTimeNow, int utcCurrentYear, int ownerGroupCount, FtpSession& session) //throw SysError
+    static FtpItem parseUnixLine(const std::string_view rawLine, time_t utcTimeNow, int utcCurrentYear, int ownerGroupCount, FtpSession& session, //throw SysError
+                                 std::string_view& nameBlanks) //blanks between time/year and (trimmed) item name
     {
         /* Unix standard listing: "ls -l --all"
 
@@ -1545,7 +1563,7 @@ private:
                 throw SysError(L"Failed to parse day of month.");
             //------------------------------------------------------------------------------------
             const std::string_view timeOrYear = parser.readRange([](const char c) { return c == ':' || isDigit(c); }); //throw SysError
-            parser.readRange(&isWhiteSpace<char>);                                                               //throw SysError
+            nameBlanks = parser.readRange(&isWhiteSpace<char>);                                                  //throw SysError
 
             TimeComp timeComp;
             timeComp.month = 1 + static_cast<int>(itMonth - std::begin(months));
@@ -1594,8 +1612,6 @@ private:
             if (itemName.empty())
                 throw SysError(L"Item name not available.");
 
-            if (itemName == "." || itemName == "..") //sometimes returned, e.g. by freefilesync.org
-                return {AFS::ItemType::folder, utfTo<Zstring>(itemName), 0, 0};
             //------------------------------------------------------------------------------------
             FtpItem item;
             if (typeTag == "d")
