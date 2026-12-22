@@ -1765,7 +1765,11 @@ std::pair<FfsGuiConfig, std::wstring /*warningMsg*/> fff::readAnyConfig(const st
                             _("Unexpected file extension:") + L' ' + fmtPath(getFileExtension(filePath)) + L'\n' +
                             _("Expected:") + L" ffs_gui, ffs_batch");
 
-    return {merge(guiCfgs), trimCpy(warningMsgAll)};
+    std::wstring warningMsgMerge;
+    const FfsGuiConfig cfgOut = merge(guiCfgs, warningMsgMerge);
+    warningMsgAll += warningMsgMerge;
+
+    return {cfgOut, trimCpy(warningMsgAll)};
 }
 
 //################################################################################################
