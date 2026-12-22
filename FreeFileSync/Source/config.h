@@ -262,6 +262,14 @@ void writeConfig(const FfsGuiConfig&      cfg, const Zstring& filePath); //
 void writeConfig(const FfsBatchConfig&    cfg, const Zstring& filePath); //throw FileError
 void writeConfig(const GlobalConfig& cfg, const Zstring& filePath); //
 
+//broken file? => rename so that it won't be overwritten with default settings when saving
+//"filePath" is cleared if this fails: caller must not save global settings during this session!
+GlobalConfig loadGlobalConfig(Zstring& filePath, std::wstring& errorMsg /*empty if no error*/); //noexcept
+
+//global settings are shared by all FFS instances: consider changes made by others since loading
+void saveGlobalConfigBatch(GlobalConfig& cfg, const GlobalConfig& cfgOnLoad, const Zstring& cfgFilePath, const Zstring& globalCfgFilePath); //throw FileError
+void saveGlobalConfigGui  (GlobalConfig  cfg, const std::vector<ConfigFileItem>& fileHistoryOnLoad,      const Zstring& globalCfgFilePath); //
+
 //convert (multiple) *.ffs_gui, *.ffs_batch files or combinations of both into target config structure:
 std::pair<FfsGuiConfig, std::wstring /*warningMsg*/> readAnyConfig(const std::vector<Zstring>& filePaths); //throw FileError
 

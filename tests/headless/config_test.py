@@ -2,7 +2,7 @@
 
 Usage (inside run_sandboxed.sh, see README.md):   python3 config_test.py [test name ...]
     FFS_CONFIG_DRIVER=<path>   config_driver made by build_config.sh
-The global_* tests drive a copy of the calls in application.cpp (see config_driver.cpp), not application.cpp itself.
+The global_* tests drive the load/save functions used by application.cpp and main_dlg.cpp (see config_driver.cpp), not these files themselves.
 """
 import os
 import re
@@ -214,15 +214,122 @@ def global_unreadable_settings_are_not_lost():
 
 
 @test
+def global_each_broken_file_gets_its_own_backup():
+    s = Scenario("global-broken-twice")
+    g = global_settings(s)
+    for content in ("<?xml broken 1", "<?xml broken 2"):
+        g.write_text(content)
+        run(s, "global-session", g)
+        expect(g.read_text().rstrip().endswith("</FreeFileSync>"), "no usable settings after the session")
+    kept = sorted(p.read_text() for p in s.root.iterdir() if p.is_file() and p != g)
+    expect(kept == ["<?xml broken 1", "<?xml broken 2"], f"backups: {kept}")
+    r = run(s, "global-session", g)
+    expect("LOAD-ERROR" not in r.out and len([p for p in s.root.iterdir() if p.is_file()]) == 3, "a good file needs no backup", r)
+
+
+@test
+def global_no_backup_possible_means_no_overwrite():
+    s = Scenario("global-readonly")
+    g = global_settings(s)
+    g.write_text("<?xml broken")
+    s.root.chmod(0o555)
+    try:
+        r = run(s, "global-session", g)
+    finally:
+        s.root.chmod(0o755)
+    expect("NOT-SAVING" in r.out and g.read_text() == "<?xml broken", "the broken file must stay as it is", r)
+
+
+@test
+def global_unreadable_file_is_left_alone():
+    """the read error may be temporary, so the file must neither be renamed nor replaced"""
+    s = Scenario("global-noaccess")
+    g = global_settings(s)
+    content = g.read_text()
+    g.chmod(0)
+    try:
+        r = run(s, "global-session", g)
+    finally:
+        if g.exists():
+            g.chmod(0o644)
+    expect("NOT-SAVING" in r.out and g.exists() and g.read_text() == content, "good settings were replaced or renamed", r)
+
+
+@test
+def global_first_start_creates_no_backup():
+    s = Scenario("global-first")
+    g = s.root / "GlobalSettings.xml"
+    r = run(s, "global-session", g)
+    expect("LOAD-ERROR" not in r.out and [p.name for p in s.root.iterdir() if p.is_file()] == [g.name], "a missing file is no error", r)
+
+
+def overlap(s, g, who, *actions):
+    """returns {job: (last sync, items processed)}"""
+    r = run(s, "global-overlap", g, who, *actions)
+    expect(r.rc == 0, "driver failed", r)
+    return r, {m[2]: (m[1], m[3]) for m in re.finditer(r'LastSync="(\d+)"[^>]*Config="/jobs/(\w+)\.ffs_batch"[^>]*Items="(-?\d+)"', g.read_text())}
+
+
+OWN, OTHER, NEW = ("/jobs/%s.ffs_batch" % x for x in ("own", "other", "new"))
+
+
+@test
 def global_overlapping_batch_keeps_newer_settings():
     s = Scenario("global-overlap")
     g = global_settings(s)
-    r = run(s, "global-overlap", g, "/jobs/own.ffs_batch", "/jobs/other.ffs_batch")
+    r, last = overlap(s, g, OWN, "other:verify", f"other:run={OTHER}@2000", f"own:run={OWN}@1500", "own:nowarn", "own:progress=777")
     text = g.read_text()
-    last = {m[2]: m[1] for m in re.finditer(r'LastSync="(\d+)"[^>]*Config="/jobs/(\w+)', text)}
-    expect(last.get("own") == "1500", f"own result missing: {last}", r)
-    expect(last.get("other") == "2000", f"the other job's last sync was reset: {last}", r)
+    expect(last.get("own") == ("1500", "1500"), f"own result missing: {last}", r)
+    expect(last.get("other") == ("2000", "2000"), f"the other job's last sync was reset: {last}", r)
     expect('<VerifyCopiedFiles Enabled="true"' in text, "the option changed meanwhile was reset", r)
+    expect('<WarnFolderNotExisting Show="false"' in text and 'Width="777"' in text, "changes of the batch run are missing", r)
+
+
+@test
+def global_batch_does_not_restore_a_removed_job():
+    s = Scenario("global-batch-removed")
+    g = global_settings(s)
+    r, last = overlap(s, g, OWN, f"other:remove={OWN}", f"other:remove={OTHER}", f"own:run={OWN}@1500")
+    expect(last == {}, f"the user removed both entries: {last}", r)
+
+
+@test
+def global_gui_takes_over_batch_results():
+    s = Scenario("global-gui-stats")
+    g = global_settings(s)
+    r, last = overlap(s, g, "gui", f"other:run={OTHER}@2000", f"own:run={OWN}@1500")
+    expect(last == {"own": ("1500", "1500"), "other": ("2000", "2000")}, f"{last}", r)
+
+
+@test
+def global_gui_newer_run_wins():
+    s = Scenario("global-gui-both")
+    g = global_settings(s)
+    r, last = overlap(s, g, "gui", f"other:run={OWN}@1500", f"other:run={OTHER}@2500", f"own:run={OWN}@2000", f"own:run={OTHER}@2000")
+    expect(last == {"own": ("2000", "2000"), "other": ("2500", "2500")}, f"{last}", r)
+
+
+@test
+def global_gui_in_sync_time_keeps_the_newer_log():
+    """a comparison without differences only updates the time: result and log of a batch run in between must be kept"""
+    s = Scenario("global-gui-insync")
+    g = global_settings(s)
+    r, last = overlap(s, g, "gui", f"other:run={OWN}@1500", f"own:insync={OWN}@2000")
+    expect(last["own"] == ("2000", "1500"), f"{last}", r)
+
+
+@test
+def global_gui_history_add_and_remove():
+    s = Scenario("global-gui-history")
+    g = global_settings(s)
+    r, last = overlap(s, g, "gui", f"own:remove={OWN}", f"other:add={NEW}")
+    expect(list(last) == ["other", "new"], f"removed here: own, added elsewhere: new, but: {last}", r)
+
+    r, last = overlap(s, g, "gui", f"other:remove={OTHER}")
+    expect(list(last) == ["new"], f"removed elsewhere: other, but: {last}", r)
+
+    r, last = overlap(s, g, "gui", f"other:remove={NEW}", f"own:use={NEW}")
+    expect(list(last) == ["new"], f"still open here, so it should stay: {last}", r)
 
 
 if __name__ == "__main__":
