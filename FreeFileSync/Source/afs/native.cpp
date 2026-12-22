@@ -586,7 +586,7 @@ private:
 
     //symlink handling: follow
     //already existing: fail
-    void copyNewFolderForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const override //throw FileError
+    std::optional<FileError> copyNewFolderForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const override //throw FileError
     {
         initComForThread(); //throw FileError
 
@@ -595,10 +595,6 @@ private:
 
         zen::createDirectory(targetPathNative); //throw FileError, ErrorTargetExisting
 
-        //[!] don't leave a folder with wrong permissions behind: caller considers an existing folder as success!
-        ZEN_ON_SCOPE_FAIL(try { zen::removeDirectoryPlain(targetPathNative); }
-                              catch (const FileError& e) { logExtraError(e.toString()); });
-
         try
         {
             copyDirectoryAttributes(sourcePathNative, targetPathNative); //throw FileError
@@ -606,7 +602,13 @@ private:
         catch (FileError&) {} //[!] too unimportant + too frequent for external devices, e.g. "ERROR_INVALID_PARAMETER [SetFileInformationByHandle(FileBasicInfo)]" on Samba share
 
         if (copyFilePermissions)
-            copyItemPermissions(sourcePathNative, targetPathNative, ProcSymlink::follow); //throw FileError
+            try
+            {
+                copyItemPermissions(sourcePathNative, targetPathNative, ProcSymlink::follow); //throw FileError
+            }
+            catch (const FileError& e) { return e; } //[!] keep the folder: e.g. "chown" requires admin rights => would fail during each sync and child items were never copied
+
+        return std::nullopt;
     }
 
     //already existing: fail

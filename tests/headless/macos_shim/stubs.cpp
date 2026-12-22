@@ -112,7 +112,7 @@ private:
     void moveAndRenameItemForSameAfsType(const AfsPath& from, const AbstractPath& to) const override { AFS::moveAndRenameItem(loc(from), loc(to)); }
     FileCopyResult copyFileForSameAfsType(const AfsPath& from, const StreamAttributes& attr, const AbstractPath& to, bool, const IoCallback& cb) const override
     { return copyFileAsStream(from, attr, to, cb); }
-    void copyNewFolderForSameAfsType(const AfsPath&, const AbstractPath& to, bool) const override { AFS::createFolderPlain(to); }
+    std::optional<FileError> copyNewFolderForSameAfsType(const AfsPath&, const AbstractPath& to, bool) const override { AFS::createFolderPlain(to); return std::nullopt; }
     void copySymlinkForSameAfsType(const AfsPath&, const AbstractPath&, bool) const override { throw FileError(L"test: symlinks not supported"); }
     FileIconHolder getFileIcon      (const AfsPath&, int) const override { return {}; }
     ImageHolder    getThumbnailImage(const AfsPath&, int) const override { return {}; }

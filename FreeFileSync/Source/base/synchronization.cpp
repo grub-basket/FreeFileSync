@@ -9,6 +9,7 @@
 #include <zen/process_priority.h>
 #include "algorithm.h"
 #include "db_file.h"
+#include "dir_lock.h"
 #include "status_handler_impl.h"
 #include "versioning.h"
 #include "binary.h"
@@ -722,8 +723,8 @@ void copySymlink(const AbstractPath& sourcePath, const AbstractPath& targetPath,
 { parallelScope([sourcePath, targetPath, copyFilePermissions] { AFS::copySymlink(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
 
 inline
-void copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, std::mutex& singleThread) //throw FileError
-{ parallelScope([sourcePath, targetPath, copyFilePermissions] { return AFS::copyNewFolder(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
+std::optional<FileError> copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, std::mutex& singleThread) //throw FileError
+{ return parallelScope([sourcePath, targetPath, copyFilePermissions] { return AFS::copyNewFolder(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
 
 inline
 void removeFilePlain(const AbstractPath& filePath, std::mutex& singleThread) //throw FileError
@@ -736,13 +737,26 @@ void checkBaseFolderAvailable(const AbstractPath& baseFolderPath, std::mutex& si
 {
     parallelScope([baseFolderPath]
     {
-        bool folderEmpty = true;
-        AFS::traverseFolder(baseFolderPath, //throw FileError
-        [&](const AFS::FileInfo&    fi) { folderEmpty = false; },
-        [&](const AFS::FolderInfo&  fi) { folderEmpty = false; },
-        [&](const AFS::SymlinkInfo& si) { folderEmpty = false; });
+        struct UserItemFound {}; //perf: don't process remaining items
 
-        if (folderEmpty) //most likely the mount point of a volume that is not mounted anymore
+        auto onItem = [](const Zstring& itemName)
+        {
+            if (!endsWith(itemName, SYNC_DB_FILE_ENDING) && //FFS's own files might have been created on the unmounted folder
+                !endsWith(itemName, LOCK_FILE_ENDING) &&
+                !endsWith(itemName, AFS::TEMP_FILE_ENDING))
+                throw UserItemFound();
+        };
+        try
+        {
+            AFS::traverseFolder(baseFolderPath, //throw FileError, UserItemFound
+            [&](const AFS::FileInfo&    fi) { onItem(fi.itemName); },
+            [&](const AFS::FolderInfo&  fi) { onItem(fi.itemName); },
+            [&](const AFS::SymlinkInfo& si) { onItem(si.itemName); });
+        }
+        catch (UserItemFound) { return; }
+
+        if (!getNativeItemPath(baseFolderPath).empty()) //most likely the mount point of a volume that is not mounted anymore
+            //else: FTP, SFTP, Google Drive: there are no mount points => being able to read the folder is good enough
             throw FileError(replaceCpy(_("Source folder %x not found."), L"%x", fmtPath(AFS::getDisplayPath(baseFolderPath))));
     }, singleThread);
 }
@@ -2230,10 +2244,11 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
             if (parallel::itemExists(folder.getAbstractPath<sideSrc>(), singleThread_)) //throw FileError
             {
                 AsyncItemStatReporter statReporter(1, 0, acb_);
+                std::optional<FileError> errorPermissions;
                 try
                 {
                     //already existing: fail
-                    parallel::copyNewFolder(folder.getAbstractPath<sideSrc>(), targetPath, copyFilePermissions_, singleThread_); //throw FileError
+                    errorPermissions = parallel::copyNewFolder(folder.getAbstractPath<sideSrc>(), targetPath, copyFilePermissions_, singleThread_); //throw FileError
                 }
                 catch (FileError&)
                 {
@@ -2258,6 +2273,9 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
                 //update FolderPair
                 folder.setSyncedTo<sideTrg>(false, //isSymlinkTrg
                                             folder.isFollowedSymlink<sideSrc>());
+
+                if (errorPermissions) //log only; no popup: folder exists => continue with child items
+                    acb_.logMessage(errorPermissions->toString(), PhaseCallback::MsgType::error); //throw ThreadStopRequest
             }
             else //source deleted meanwhile...
             {
@@ -2473,6 +2491,7 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
             const AbstractPath folderPath = baseFolder.getAbstractPath<side>();
             constexpr SelectSide sideSrc = getOtherSide<side>;
 
+            std::optional<FileError> errorPermissions;
             const std::wstring errMsg = tryReportingError([&]
             {
                 if (baseFolder.getFolderStatus<sideSrc>() == BaseFolderStatus::existing) //copy file permissions
@@ -2486,7 +2505,7 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
                                                    AFS::supportPermissionCopy(sourcePath, parentPath ? *parentPath : folderPath); //throw FileError
                     //folderPath is not yet existing => check parent folder
 
-                    AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
+                    errorPermissions = AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
                 }
                 else
                     AFS::createFolderIfMissingRecursion(folderPath); //throw FileError
@@ -2494,6 +2513,9 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
 
                 baseFolder.setFolderStatus<side>(BaseFolderStatus::existing); //update our model!
             }, callback); //throw X
+
+            if (errorPermissions) //log only; no popup: folder exists => continue with child items
+                callback.logMessage(errorPermissions->toString(), PhaseCallback::MsgType::error); //throw X
 
             return errMsg.empty();
         }

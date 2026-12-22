@@ -293,7 +293,8 @@ struct AbstractFileSystem //THREAD-SAFETY: "const" member functions must model t
                                                 const std::function<void(const AbstractPath& filePath)>& onVerifyFile /*throw X*/ = nullptr);
     //already existing: fail
     //symlink handling: follow
-    static void copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions); //throw FileError
+    //returns failure to copy permissions: new folder exists nevertheless!
+    static std::optional<zen::FileError> copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions); //throw FileError
 
     //already existing: fail
     static void copySymlink(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions); //throw FileError
@@ -434,7 +435,8 @@ private:
 
     //symlink handling: follow
     //already existing: fail
-    virtual void copyNewFolderForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const = 0; //throw FileError
+    //returns failure to copy permissions: new folder exists nevertheless!
+    virtual std::optional<zen::FileError> copyNewFolderForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const = 0; //throw FileError
 
     //already existing: fail
     virtual void copySymlinkForSameAfsType(const AfsPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) const = 0; //throw FileError
@@ -557,7 +559,7 @@ void AbstractFileSystem::moveAndRenameItem(const AbstractPath& pathFrom, const A
 
 
 inline
-void AbstractFileSystem::copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) //throw FileError
+std::optional<zen::FileError> AbstractFileSystem::copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions) //throw FileError
 {
     using namespace zen;
 
@@ -567,11 +569,12 @@ void AbstractFileSystem::copyNewFolder(const AbstractPath& sourcePath, const Abs
         createFolderPlain(targetPath); //throw FileError
 
         if (copyFilePermissions)
-            throw FileError(replaceCpy(_("Cannot write permissions of %x."), L"%x", fmtPath(getDisplayPath(targetPath))),
-                            _("Operation not supported between different devices."));
+            return FileError(replaceCpy(_("Cannot write permissions of %x."), L"%x", fmtPath(getDisplayPath(targetPath))),
+                             _("Operation not supported between different devices."));
+        return std::nullopt;
     }
     else
-        sourcePath.afsDevice.ref().copyNewFolderForSameAfsType(sourcePath.afsPath, targetPath, copyFilePermissions); //throw FileError
+        return sourcePath.afsDevice.ref().copyNewFolderForSameAfsType(sourcePath.afsPath, targetPath, copyFilePermissions); //throw FileError
 }
 
 

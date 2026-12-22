@@ -224,6 +224,60 @@ def read_error_on_right_protects_item_with_other_case():
     expect(s.read("L/abc.txt") == "only good copy", "the good copy was deleted", r)
 
 
+def deleted_folder_with_unreadable_item(folder, side="R", **opts):
+    """<folder> was in sync, then an item on <side> becomes a broken link and the other side's "F" is deleted"""
+    other = "L" if side == "R" else "R"
+    s = Scenario(f"readerr-parent-{side}")
+    for f in ("F/a.txt", f"{folder}/item.txt", f"{folder}/b.txt", "keep.txt"):
+        s.write("L/" + f, "x", now() - 1000)
+    s.run(symlinks="follow", **opts)
+    s.remove(f"{side}/{folder}/item.txt"); (s.root / side / folder / "item.txt").symlink_to("missing-target")
+    s.remove(f"{other}/F")
+    for n in range(2): #second run: folder must not be deleted after its other items are gone
+        r = s.run(symlinks="follow", **opts)
+        expect((s.root / side / folder / "item.txt").is_symlink(), f"run {n + 1}: unreadable item was deleted together with its folder", r)
+        expect("errors=0" not in r.out, "test setup: item should not be readable", r)
+        expect(not (s.root / side / "F/a.txt").exists() and not (s.root / side / folder / "b.txt").exists(), "the other items should be deleted", r)
+        expect(not (s.root / other / "F").exists(), "the deleted folder came back", r)
+
+
+@test
+def read_error_protects_parent_folder_twoway():
+    """An item that can't be read was never compared => don't delete it by deleting its folder."""
+    for side in "RL":
+        deleted_folder_with_unreadable_item("F", side)
+
+
+@test
+def read_error_protects_parent_folder_twoway_nested():
+    for side in "RL":
+        deleted_folder_with_unreadable_item("F/sub/deep", side)
+
+
+@test
+def read_error_protects_parent_folder_mirror():
+    for folder in ("F", "F/sub/deep"):
+        deleted_folder_with_unreadable_item(folder, **MIRROR)
+
+
+@test
+def read_error_does_not_block_new_folder():
+    """One unreadable item in a new folder: all others are copied nevertheless."""
+    for side, opts in (("L", {}), ("R", {}), ("L", MIRROR)):
+        other = "L" if side == "R" else "R"
+        s = Scenario("readerr-new-folder")
+        s.write(f"{side}/new/a.txt", "a", now() - 1000); s.write(f"{side}/new/sub/b.txt", "b", now() - 1000)
+        (s.root / side / "new/link").symlink_to("missing-target"); (s.root / side / "new/sub/link").symlink_to("missing-target")
+        r = s.run(symlinks="follow", **opts)
+        expect(s.read(f"{other}/new/a.txt") == "a" and s.read(f"{other}/new/sub/b.txt") == "b", "readable items were not copied", r)
+        expect((s.root / side / "new/link").is_symlink() and not os.path.lexists(s.root / other / "new/link"), "unexpected change of the link", r)
+        #folder exists on both sides now => sync normally
+        s.remove(f"{side}/new/a.txt")
+        s.write(f"{side}/new/c.txt", "c")
+        r = s.run(symlinks="follow", delete="permanent", **{k: v for k, v in opts.items() if k != "delete"})
+        expect(not (s.root / other / "new/a.txt").exists() and s.read(f"{other}/new/c.txt") == "c", "folder on both sides should sync normally", r)
+
+
 @test
 def read_error_protects_item_with_other_unicode_form():
     s = Scenario("readerr-unicode")
@@ -434,6 +488,34 @@ def unmounted_source_with_empty_mount_point_is_an_error():
         s.write(f"L/f{i:02}.txt", "x" * 1000)
     r = s.run(f"hook=LOG Creating file .*f10::mv '{s.L}' '{s.root}/unplugged'; mkdir '{s.L}'", locks=0, **MIRROR)
     expect("errors=0" not in r.out, f"only {len(s.tree('R'))} of 40 files were copied, but no error was reported", r)
+
+
+@test
+def unmounted_source_with_own_files_only_is_an_error():
+    """FreeFileSync itself may have left a database or lock file in the mount point folder: still no proof that the volume is there."""
+    for own in (".sync.ffs_db", "sync.ffs_lock", "a.txt.12ab.ffs_tmp"):
+        s = Scenario("source-unmounted-own-files")
+        for i in range(10):
+            s.write(f"L/f{i:02}.txt", "x" * 1000)
+        r = s.run(f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/unplugged'; mkdir '{s.L}'; touch '{s.L}/{own}'", locks=0, **MIRROR)
+        expect("errors=0" not in r.out, f"{own}: only {len(s.tree('R'))} of 10 files were copied, but no error was reported", r)
+
+
+@test
+def empty_remote_source_is_no_error():
+    """FTP, SFTP, Google Drive: there are no mount points, so a source folder may become empty."""
+    s = Scenario("source-remote-empty")
+    s.write("L/only.txt", "x")
+    r = s.run(f"hook=LOG Synchronizing::mv '{s.L}/only.txt' '{s.root}/aside.txt'", left=f"remote:{s.L}", locks=0, variant="update", delete="permanent")
+    expect("not existing" in r.out and "errors=0" in r.out and s.tree("R") == {}, "one deleted file should be ignored", r)
+
+
+@test
+def vanished_remote_source_is_an_error():
+    s = Scenario("source-remote-gone")
+    s.write("L/only.txt", "x")
+    r = s.run(f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/gone'", left=f"remote:{s.L}", locks=0, variant="update", delete="permanent")
+    expect("errors=0" not in r.out, "source folder is not accessible, but no error was reported", r)
 
 
 @test
@@ -750,6 +832,33 @@ def versioning_retry_after_error_uses_same_name():
         expect(list(files(v).values()) == ["content"], f"{style}: expected exactly one version, found {files(v)}", r)
 
 
+@test
+def versioning_retry_does_not_replace_version_of_other_file():
+    """a.txt fails, A.txt is archived, a.txt is tried again: both have the same name in a case-insensitive versioning folder."""
+    s = Scenario("version-retry-other")
+    v = other_volume(s)
+    exe = compile_test(s, "versioning_retry_test", engine=True)
+    lower, upper = s.write("R1/a.txt", "lower"), s.write("R2/A.txt", "upper")
+    rc, out = run_exe(s, exe, v, "replace", f"chmod:0:{v}", f"{lower}:a.txt", f"chmod:755:{v}", f"{upper}:A.txt", f"{lower}:a.txt")
+    expect(re.findall("^(?:ok|error)$", out, re.M) == ["error", "ok", "error"], "the retry should fail\n" + out)
+    expect(list(files(v).values()) == ["upper"] and s.read("R1/a.txt") == "lower", f"a version was erased, left: {files(v)}\n" + out)
+
+
+@test
+def versioning_retry_is_not_blocked_by_failed_file():
+    """a.txt leaves a partial version behind, then a second file with the same version path is rejected: this must not stop the retry of a.txt."""
+    for style, other, results in (("replace", "a.txt", ["error", "error", "ok"]), ("replace", "A.txt", ["error", "error", "ok"]), ("file", "a.txt", ["error", "ok", "ok"])):
+        s = Scenario("version-retry-blocked")
+        v = other_volume(s)
+        exe = compile_test(s, "versioning_retry_test", engine=True)
+        first, second = s.write("R1/a.txt", "first"), s.write(f"R2/{other}", "second")
+        rc, out = run_exe(s, exe, v, style, f"chmod:555:{s.root}/R1", f"{first}:a.txt", f"{second}:{other}", f"chmod:755:{s.root}/R1", f"{first}:a.txt")
+        expect(re.findall("^(?:ok|error)$", out, re.M) == results, f"{style}, {other}: unexpected results\n" + out)
+        kept = files(v)
+        expect(sorted(kept.values()) == (["first"] if style == "replace" else ["first", "second"]), f"{style}, {other}: found {kept}\n" + out)
+        expect(not first.exists() and second.exists() == (style == "replace"), f"{style}, {other}: wrong sources left\n" + out)
+
+
 def locked_source(s, versdir, **opts):
     """archive the item in R/sub (style Replace), but make taking it out of its folder fail"""
     (s.L / "sub").mkdir()
@@ -855,23 +964,42 @@ def failing_system_call(s, code):
     return {"DYLD_INSERT_LIBRARIES": str(lib)}
 
 
+def failing_chown(s, folder):
+    """e.g. source folder is owned by root, but the sync isn't started by root"""
+    return failing_system_call(s, """
+        static int myChown(const char* path, uid_t uid, gid_t gid)
+        {
+            const char* folder = strstr(path, "%s");
+            if (folder && !strcmp(folder, "%s")) { errno = EPERM; return -1; }
+            return chown(path, uid, gid);
+        }
+        REPLACE(myChown, chown)""" % (folder, folder))
+
+
 @test
 def folder_permissions_that_cannot_be_copied_are_an_error():
     s = Scenario("folder-perms")
     s.write("L/private/a.txt", "x")
-    env = failing_system_call(s, """
-        static int myChown(const char* path, uid_t uid, gid_t gid)
-        {
-            const char* folder = strstr(path, "/R/private");
-            if (folder && !strcmp(folder, "/R/private")) { errno = EPERM; return -1; }
-            return chown(path, uid, gid);
-        }
-        REPLACE(myChown, chown)""")
+    s.write("L/private/sub/b.txt", "y")
+    env = failing_chown(s, "/R/private")
     r = s.run(env=env, perms=1, **MIRROR)
-    expect("errors=0" not in r.out, "folder was created with the wrong permissions, but no error was reported", r)
-    expect(not (s.R / "private").exists(), "folder with the wrong permissions left behind", r)
-    r = s.run(perms=1, **MIRROR)
-    expect(s.read("R/private/a.txt") == "x" and "errors=0" in r.out, "next sync should work", r)
+    expect("errors=1 " in r.out + " ", "folder was created with the wrong permissions: should be reported exactly once", r)
+    expect(s.tree("R") == s.tree("L"), f"content of the folder was not copied: {s.tree('R')}", r)
+    r = s.run(env=env, perms=1, **MIRROR)
+    expect(s.tree("R") == s.tree("L") and "errors=0" in r.out, "next sync should have nothing to do", r)
+
+
+@test
+def base_folder_permissions_that_cannot_be_copied_are_an_error():
+    s = Scenario("base-folder-perms")
+    s.write("L/a.txt", "x")
+    s.write("L/sub/b.txt", "y")
+    env = failing_chown(s, "/R/new")
+    r = s.run(right=s.R / "new", env=env, perms=1, **MIRROR)
+    expect("errors=1 " in r.out + " ", "base folder was created with the wrong permissions: should be reported exactly once", r)
+    expect(s.tree("R/new") == s.tree("L"), f"folder pair was skipped: {s.tree('R/new')}", r)
+    r = s.run(right=s.R / "new", env=env, perms=1, **MIRROR)
+    expect(s.tree("R/new") == s.tree("L") and "errors=0" in r.out, "next sync should have nothing to do", r)
 
 
 @test

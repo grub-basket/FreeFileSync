@@ -81,16 +81,26 @@ VersionPathRegistry::Reservation VersionPathRegistry::reserve(const AbstractPath
     {
         std::vector<Entry>& samePath = entries[{versionPath.afsDevice, versionPath.afsPath.value}];
 
-        Reservation output;
+        Reservation output{.isNew = true};
         for (const Entry& entry : samePath)
             if (entry.sourcePath == sourcePath && entry.versionPath == versionPath)
-                return output; //retry after error
+                output.isNew = false; //retry after error: [!] other items might have been added in the meantime
             else
-                output.earlierPaths.push_back(entry.versionPath);
+                output.otherPaths.push_back(entry.versionPath);
 
-        samePath.push_back({versionPath, sourcePath});
-        output.isNew = true;
+        if (output.isNew)
+            samePath.push_back({versionPath, sourcePath});
         return output;
+    });
+}
+
+
+void VersionPathRegistry::release(const AbstractPath& versionPath, const AbstractPath& sourcePath)
+{
+    entries_.access([&](auto& entries)
+    {
+        std::erase_if(entries[{versionPath.afsDevice, versionPath.afsPath.value}], [&](const Entry& entry)
+        { return entry.sourcePath == sourcePath && entry.versionPath == versionPath; });
     });
 }
 
@@ -344,12 +354,14 @@ FileVersioner::VersionTarget FileVersioner::reserveVersionedPath(const AbstractP
     if (versioningStyle_ == VersioningStyle::replace)
     {
         const AbstractPath versionPath = generateVersionedPath(relativePath, 0 /*secondsOffset*/);
-        const std::vector<AbstractPath> earlierPaths = versionPaths_.reserve(versionPath, sourcePath).earlierPaths;
+        const VersionPathRegistry::Reservation res = versionPaths_.reserve(versionPath, sourcePath);
+        ZEN_ON_SCOPE_FAIL(if (res.isNew) versionPaths_.release(versionPath, sourcePath));
+
         const std::optional<AFS::ItemType> existingType = tryGetItemType(versionPath);
 
-        for (const AbstractPath& earlierPath : earlierPaths)
-            if (earlierPath == versionPath ||
-                (existingType && isSameItem(earlierPath, versionPath))) //throw FileError
+        for (const AbstractPath& otherPath : res.otherPaths)
+            if (otherPath == versionPath ||
+                (existingType && isSameItem(otherPath, versionPath))) //throw FileError
                 //not (yet) existing => different item, or created by parallel thread in the meantime => move/copy fails with "already existing"
                 throw FileError(AFS::generateMoveErrorMsg(sourcePath, versionPath),
                                 replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(AFS::getItemName(versionPath))));
@@ -362,7 +374,12 @@ FileVersioner::VersionTarget FileVersioner::reserveVersionedPath(const AbstractP
         const AbstractPath versionPath = generateVersionedPath(relativePath, secondsOffset);
         const VersionPathRegistry::Reservation res = versionPaths_.reserve(versionPath, sourcePath);
 
-        if (res.earlierPaths.empty())
+        if (!res.otherPaths.empty())
+        {
+            if (res.isNew)
+                versionPaths_.release(versionPath, sourcePath);
+        }
+        else
         {
             const std::optional<AFS::ItemType> existingType = tryGetItemType(versionPath);
             if (!existingType || !res.isNew /*e.g. partial copy of previous attempt*/)
