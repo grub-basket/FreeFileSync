@@ -59,6 +59,17 @@ def exclude_via_context_menu_reaches_all_sibling_folders():
 
 
 @test
+def filter_change_reaches_siblings_of_nested_folder():
+    """An excluded folder must not hide its siblings on any level, nor the siblings of its parent."""
+    s = Scenario("refilter-nested")
+    for d in ("p/a", "p/b", "q/a", "q/b"):
+        s.write(f"R/{d}/x.txt", d)
+    r = s.run("act=refilter:/p/a/|/p/b/|/q/a/", **MIRROR)
+    expect(s.read("R/p/a/x.txt") == "p/a" and s.read("R/p/b/x.txt") == "p/b" and s.read("R/q/a/x.txt") == "q/a", "an excluded folder was deleted", r)
+    expect(s.read("R/q/b/x.txt") is None, "the folder that is not excluded should be deleted", r)
+
+
+@test
 def filter_change_can_reactivate_later_folders():
     """Loosening a filter while an earlier folder stays excluded must bring the later folders back."""
     s = Scenario("reinclude")

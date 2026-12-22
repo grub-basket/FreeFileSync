@@ -988,10 +988,9 @@ private:
                 //exclude all files dirs in subfolders => incompatible with STRATEGY_OR!
                 auto onFsItem = [](FileSystemObject& fsObj) { fsObj.setActive(false); };
                 visitFSObjectRecursively(static_cast<ContainerObject&>(folder), onFsItem, onFsItem, onFsItem);
-                return;
             }
-
-            recurse(folder);
+            else
+                recurse(folder);
         }
     }
 
