@@ -83,7 +83,7 @@ const char gdriveFolderMimeType  [] = "application/vnd.google-apps.folder";
 const char gdriveShortcutMimeType[] = "application/vnd.google-apps.shortcut"; //= symbolic link!
 
 const char DB_FILE_DESCR[] = "FreeFileSync";
-const int  DB_FILE_VERSION = 5; //2021-05-15
+const int  DB_FILE_VERSION = 6; //2026-12-21
 
 std::string getGdriveClientId    () { return ""; } // => replace with live credentials
 std::string getGdriveClientSecret() { return ""; } //
@@ -2057,7 +2057,8 @@ public:
 
     void notifyFolderContent(const FileStateDelta& stateDelta, const std::string& folderId, const std::vector<GdriveItem>& childItems)
     {
-        folderContents_[folderId].isKnownFolder = true;
+        if (!stateDelta.changedIds->contains(folderId)) //else: folder was changed or even deleted in the meantime => read again during next access
+            folderContents_[folderId].isKnownFolder = true;
 
         for (const GdriveItem& item : childItems)
             notifyItemUpdated(stateDelta, item.itemId, &item.details);
@@ -2277,9 +2278,10 @@ private:
     void updateItemState(const std::string& itemId, const GdriveItemDetails* details)
     {
         auto it = itemDetails_.find(itemId);
-        if (!details == (it == itemDetails_.end()))
-            if (!details || *details == it->second) //notified changes match our current file state
-                return; //=> avoid misleading changeLog_ entries after Google Drive sync!!!
+        if (details && it != itemDetails_.end() && *details == it->second) //notified changes match our current file state
+            return; //=> avoid misleading changeLog_ entries after Google Drive sync!!!
+        //[!] deletion of unknown item: don't return! item might be part of a folder listing currently in progress => notifyItemUpdated() needs to know
+        //    (harmless for echo of our own deletion: notifyItemUpdated() finds that "not existing" matches our current file state)
 
         //update change logs (and clean up obsolete entries)
         std::erase_if(changeLog_, [&](std::weak_ptr<ItemIdDelta>& weakPtr)
@@ -2848,7 +2850,8 @@ private:
             const int streamVersion = readNumber<int32_t>(streamIn); //throw SysErrorUnexpectedEos
 
             if (streamVersion == DB_FILE_VERSION ||
-                streamVersion == 4) //TODO: remove migration code at some time! 2021-05-15
+                streamVersion == 5 || //TODO: remove migration code at some time! 2026-12-21
+                streamVersion == 4)   //TODO: remove migration code at some time! 2021-05-15
             {
                 const std::string& uncompressedStream = decompress({streamIn.buf().begin() + streamIn.pos(), streamIn.buf().end()}); //throw SysError
                 MemoryStreamIn streamInBody(uncompressedStream);
@@ -2858,7 +2861,7 @@ private:
                 auto drivesBuf = [&]
                 {
                     //TODO: remove migration code at some time! 2021-05-15
-                    if (streamVersion <= 4) //fully discard old state due to revamped shared drive handling
+                    if (streamVersion <= 5) //fully discard old state: v4: revamped shared drive handling; v5: may contain files already deleted on Google Drive
                         return makeSharedRef<GdriveDrivesBuffer>(accessBuf.ref()); //throw SysError
                     else
                         return makeSharedRef<GdriveDrivesBuffer>(streamVersion, streamInBody, accessBuf.ref()); //throw SysError

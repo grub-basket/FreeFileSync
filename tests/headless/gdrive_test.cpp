@@ -570,6 +570,28 @@ void deletionDuringFirstListingIsSeen()
     expect(r.has("create-right x.txt") && !r.has("equal x.txt"), "file does not exist on Drive, but is reported as 'equal' in all later runs");
 }
 
+//buffer files of version 5 may contain files that don't exist anymore: discard the state, but keep the login
+void oldBufferFileIsDiscarded()
+{
+    const std::string backup = fake::addFolder("ROOT", "Backup");
+    const std::string x = fake::addFile(backup, "x.txt", "x");
+    createAccount();
+    writeLocal(root / "L/x.txt", "x", T2024);
+    expect(run(local("L"), DRIVE + Zstr("/Backup"), {.sync = false}).has("equal x.txt"), "test is broken");
+    gdriveTeardown();
+
+    std::erase_if(fake::items, [&](const fake::Item& i) { return i.id == x; }); //gone without change notification
+    const Zstring dbPath((root / "GoogleDrive" / (std::string(EMAIL) + ".db")).c_str());
+    std::string buf = getFileContent(dbPath, nullptr);
+    const int32_t version = 5;
+    std::memcpy(buf.data() + sizeof(DB_FILE_DESCR), &version, sizeof(version));
+    setFileContent(dbPath, buf, nullptr);
+
+    startSession();
+    const Result r = run(local("L"), DRIVE + Zstr("/Backup"), {.sync = false});
+    expect(r.has("create-right x.txt") && r.errors.empty(), "outdated state of the old buffer file was used");
+}
+
 //guards the fix: no endless conflicts after our own deletion
 void ownDeletionDoesNotConfuseBuffer()
 {
@@ -657,7 +679,7 @@ const std::vector<std::pair<std::string, void(*)()>> TESTS
     T(failedUploadKeepsForeignFile), T(cancelledUploadKeepsForeignFile), T(ownFileIsCleanedUpAfterLateFailure),
     T(unreadableSourceKeepsOldVersion), T(failedUploadKeepsOldVersion), T(cancelledUploadKeepsOldVersion), T(overwriteWorks), T(failedDbUploadKeepsOldDb),
     T(shortcutToSharedDriveSeesChanges),
-    T(deletionDuringFirstListingIsSeen), T(ownDeletionDoesNotConfuseBuffer),
+    T(deletionDuringFirstListingIsSeen), T(oldBufferFileIsDiscarded), T(ownDeletionDoesNotConfuseBuffer),
     T(duplicateFileNamesAreReported),
     T(trashedStarredFolderIsMissing1), T(trashedStarredFolderIsMissing2),
     T(separatorInNameHitsNoOtherFile), T(separatorInNameIsReported), T(dotDotNameStaysInsideBaseFolder),
