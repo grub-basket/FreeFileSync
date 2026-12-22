@@ -549,9 +549,16 @@ void MainDialog::create(const GlobalConfig& globalCfg, const Zstring& globalCfgF
 
 void MainDialog::create(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
                         const GlobalConfig& globalCfg, const Zstring& globalCfgFilePath,
-                        bool startComparison)
+                        bool startComparison,
+                        const FfsGuiConfig* lastSavedCfg)
 {
     MainDialog* mainDlg = new MainDialog(guiCfg, cfgFilePaths, globalCfg, globalCfgFilePath);
+
+    if (lastSavedCfg) //MainDialog() considers "guiCfg" as saved
+    {
+        mainDlg->lastSavedCfg_ = *lastSavedCfg;
+        mainDlg->updateUnsavedCfgStatus();
+    }
 
     //avoid Windows 10 white flash when showing dark mode window: https://chromium-review.googlesource.com/c/chromium/src/+/6092335
 #if 0 //variant 1: works, but no fade-in animation
@@ -6247,7 +6254,7 @@ void MainDialog::onMenuOptions(wxCommandEvent& event)
             //should work on macOS/Linux, but not on Windows (until wxWidgets fixes their s...)
 
             //show new dialog, then delete old one
-            MainDialog::create(getConfig(), activeConfigFiles_, getGlobalCfgBeforeExit(), globalCfgFilePath_, false /*startComparison*/);
+            MainDialog::create(getConfig(), activeConfigFiles_, getGlobalCfgBeforeExit(), globalCfgFilePath_, false /*startComparison*/, &lastSavedCfg_);
             Destroy();
         }
         catch (ErrorRestartRequired&)//changing color scheme failed => restart app
@@ -6497,7 +6504,7 @@ void MainDialog::switchProgramLanguage(wxLanguage langId)
     newGlobalCfg.programLanguage = langId;
 
     //show new dialog, then delete old one
-    MainDialog::create(getConfig(), activeConfigFiles_, newGlobalCfg, globalCfgFilePath_, false /*startComparison*/);
+    MainDialog::create(getConfig(), activeConfigFiles_, newGlobalCfg, globalCfgFilePath_, false /*startComparison*/, &lastSavedCfg_);
 
     //don't use Close():
     //1. we don't want to show the prompt to save current config in onClose()

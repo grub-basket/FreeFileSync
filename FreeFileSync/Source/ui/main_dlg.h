@@ -38,7 +38,8 @@ public:
     //- switching from batch run to GUI on warnings dialog
     static void create(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
                        const GlobalConfig& globalCfg, const Zstring& globalCfgFilePath, //take over ownership => save on exit
-                       bool startComparison);
+                       bool startComparison,
+                       const FfsGuiConfig* lastSavedCfg = nullptr); //set if "guiCfg" may contain unsaved changes
 
 private:
     MainDialog(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
