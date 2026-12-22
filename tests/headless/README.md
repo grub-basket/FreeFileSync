@@ -4,7 +4,20 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 (`Source/base`, native file access, `zen`) on macOS with small shims, so that compare + sync can be tested on real folders.
 
 - `build.sh <output dir> [source root] [extra flags]` builds the driver `ffs_headless` (see the comment at the top of `ffs_headless.cpp` for its options).
-- `run_sandboxed.sh <test folder> <command>` runs a command that can write only below one `_claude-test-*` folder.
+- `run_sandboxed.sh <test folder>[:<another one>] <command>` runs a command that can write only below the given `_claude-test-*` folders, without network.
 - `ffstest.py` is the scenario helper, `smoke_test.py` the basic check.
+- `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
+
+Settings (environment variables):
+
+- `FFS_DRIVER`: the engine build to test.
+- `FFS_TEST_BASE`: where scenario folders are created. Use a case-sensitive volume, otherwise two names that differ only in case can't be tested.
+- `FFS_TEST_VOL2`: a folder on a different volume, for moves between volumes.
+
+Example:
+
+    ./build.sh /Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed
+    FFS_DRIVER=/Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed/ffs_headless \
+        ./run_sandboxed.sh /Volumes/FFSTEST/_claude-test-ffs:/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2 python3 regression_test.py
 
 Not covered: GUI, FTP, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.

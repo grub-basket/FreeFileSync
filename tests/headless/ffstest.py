@@ -48,6 +48,14 @@ class Scenario:
             os.utime(p, (mtime, mtime))
         return p
 
+    def write_big(self, path, megabytes, mtime=None):
+        """a file that takes long to read but uses hardly any disk space (sparse)"""
+        p = self.write(path, b"big")
+        os.truncate(p, megabytes * 1024 * 1024)
+        if mtime is not None:
+            os.utime(p, (mtime, mtime))
+        return p
+
     def read(self, path):
         p = self.root / path
         return p.read_text() if p.is_file() else None
