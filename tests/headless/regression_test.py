@@ -234,6 +234,7 @@ def followed_symlink_update_with_versioning_on_other_volume():
     r = s.run(variant="update", symlinks="follow", delete="versioning", versdir=v)
     expect(s.read("R/link.txt") == "new", "the file behind the link can't be updated", r)
     expect((v / "link.txt").read_text() == "old", "the old version was not archived", r)
+    expect((s.R / "link.txt").is_symlink() and s.read("R/real/real.txt") == "new", "the link was replaced instead of followed", r)
 
 
 # ------------------------------------------------ versioning.cpp ------------------------------------------------
