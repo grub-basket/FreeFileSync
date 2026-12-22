@@ -9,7 +9,8 @@
                                                                               A GUI or the batch job <own cfg> loads the settings; then every action in the given order:
                                                                               "other:" = a different instance loads, changes and saves, "own:" = change by this instance;
                                                                               finally this instance saves.
-        actions: run=<cfg>@<time>  insync=<cfg>@<time>  add=<cfg>  remove=<cfg>  use=<cfg>  verify  nowarn  progress=<width>
+        actions: run=<cfg>@<time>  insync=<cfg>@<time>  add=<cfg>  remove=<cfg>  verify  nowarn  progress=<width>
+        other:broken-batch   the settings file gets broken, then a batch job starts and ends: it replaces the file by default settings
     The global-* commands use the load/save functions called by application.cpp and main_dlg.cpp, which need wxWidgets and can't be built here.   */
 #define main ffs_headless_main
 #include "ffs_headless.cpp"
@@ -67,7 +68,6 @@ void changeGlobal(GlobalConfig& cfg, const std::string& action)
     }
     else if (name == "add")      history.emplace_back(cfgPath, LastRunStats(), wxColor());
     else if (name == "remove")   std::erase_if(history, [&](const ConfigFileItem& cfi) { return equalNativePath(cfi.cfgFilePath, cfgPath); });
-    else if (name == "use")      cfg.mainDlg.config.lastUsedFiles = {cfgPath};
     else if (name == "verify")   cfg.verifyFileCopy = true;
     else if (name == "nowarn")   cfg.warnDlgs.warnFolderNotExisting = false;
     else if (name == "progress") cfg.dpiLayouts[getDpiScalePercent()].progressDlg.size.x = std::stoi(arg);
@@ -112,6 +112,13 @@ int main(int argc, char* argv[])
             for (size_t i = 3; i < a.size(); ++i)
                 if (startsWith(a[i], "own:"))
                     changeGlobal(own, a[i].substr(4)); //throw FileError
+                else if (a[i] == "other:broken-batch")
+                {
+                    Zstring otherPath = utfTo<Zstring>(a[1]);
+                    setFileContent(otherPath, "<?xml broken", nullptr); //throw FileError
+                    GlobalConfig other = loadGlobal(otherPath);
+                    saveGlobalConfigBatch(other, GlobalConfig(other), Zstr("/jobs/batch.ffs_batch"), otherPath); //throw FileError
+                }
                 else if (startsWith(a[i], "other:"))
                 {
                     GlobalConfig other = readGlobalConfig(utfTo<Zstring>(a[1])).first; //throw FileError

@@ -325,11 +325,45 @@ def global_gui_history_add_and_remove():
     r, last = overlap(s, g, "gui", f"own:remove={OWN}", f"other:add={NEW}")
     expect(list(last) == ["other", "new"], f"removed here: own, added elsewhere: new, but: {last}", r)
 
-    r, last = overlap(s, g, "gui", f"other:remove={OTHER}")
-    expect(list(last) == ["new"], f"removed elsewhere: other, but: {last}", r)
+    r, last = overlap(s, g, "gui", f"own:remove={OTHER}")
+    expect(list(last) == ["new"], f"removed here: other, but: {last}", r)
 
-    r, last = overlap(s, g, "gui", f"other:remove={NEW}", f"own:use={NEW}")
-    expect(list(last) == ["new"], f"still open here, so it should stay: {last}", r)
+
+# An entry of our list that is missing on disk is kept, even if the user removed it in another window: there are other reasons why it can be missing,
+# and losing color, last sync time and log of a job is worse than showing a removed entry again.
+def colored_settings(s):
+    g = global_settings(s)
+    g.write_text(g.read_text().replace('Log=""', 'Log="/logs/job.html" Color="FF8000"'))
+    return g
+
+
+def history_items(g):
+    return re.findall(r"<Item LastSync=[^>]*/>", g.read_text())
+
+
+@test
+def global_gui_keeps_entry_pruned_by_other_instance():
+    """another window removes jobs whose drive is offline when it starts: see MainDialog::cfgHistoryRemoveObsolete()"""
+    s = Scenario("global-gui-pruned")
+    g = colored_settings(s)
+    r, last = overlap(s, g, "gui")
+    before = history_items(g)
+    expect(len(before) == 2 and all("FF8000" in i and "/logs/job.html" in i for i in before), f"test setup: {before}", r)
+    r, last = overlap(s, g, "gui", f"other:remove={OTHER}")
+    expect(history_items(g) == before, f"color, last sync or log are lost: {history_items(g)}", r)
+    r, last = overlap(s, g, "gui", f"other:remove={OTHER}", f"own:run={OTHER}@2000")
+    expect(last == {"own": ("1000", "1"), "other": ("2000", "2000")}, f"{last}", r)
+
+
+@test
+def global_gui_keeps_history_after_batch_replaced_broken_settings():
+    s = Scenario("global-gui-defaults")
+    g = colored_settings(s)
+    r, last = overlap(s, g, "gui")
+    before = history_items(g)
+    r, last = overlap(s, g, "gui", "other:broken-batch")
+    expect("LOAD-ERROR" in r.out and (s.root / "GlobalSettings.xml.bak1").exists(), "test setup: the batch job should have found a broken file", r)
+    expect(len(before) == 2 and history_items(g) == before, f"color, last sync or log are lost: {history_items(g)}", r)
 
 
 if __name__ == "__main__":

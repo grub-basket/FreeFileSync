@@ -2311,15 +2311,10 @@ void fff::saveGlobalConfigGui(GlobalConfig cfg, const std::vector<ConfigFileItem
                 if (itemOld && item.backColor == itemOld->backColor)
                     item.backColor = itemNow->backColor;
             }
-            else if (itemOld) //-> removed by other GUI instance: respect user's decision unless still in use
-            {
-                const std::vector<Zstring>& lastUsed = cfg.mainDlg.config.lastUsedFiles;
-
-                const bool inUse = stats.startTime != statsOld.startTime || !equalIgnoreStartTime(stats, statsOld) ||
-                                   std::any_of(lastUsed.begin(), lastUsed.end(), [&](const Zstring& filePath) { return equalNativePath(filePath, item.cfgFilePath); });
-                if (!inUse)
-                    continue;
-            }
+            //else: keep, even if removed by the user in another GUI instance: can't be distinguished from
+            //- MainDialog::cfgHistoryRemoveObsolete() of another instance while the drive was offline
+            //- broken settings file replaced by default settings: see tryReadGlobalConfig()
+            //=> showing a removed item again is the lesser evil compared to losing color, last sync time and log
 
             historyMerged.push_back(item);
         }
