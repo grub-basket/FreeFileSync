@@ -7,6 +7,8 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 - `run_sandboxed.sh <test folder>[:<another one>] <command>` runs a command that can write only below the given `_claude-test-*` folders, without network.
 - `ffstest.py` is the scenario helper, `smoke_test.py` the basic check.
 - `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
+- `ftp_test.cpp` has the FTP tests: a fake server on 127.0.0.1 that copies the reply texts of vsftpd and Pure-FTPd. It needs a driver built with `FFS_BUILD_FTP=1`
+  (use a separate output dir) and `FFS_SANDBOX_LOCALHOST=1` for `run_sandboxed.sh`; see the comment at the top of the file.
 
 Settings (environment variables):
 
@@ -20,4 +22,4 @@ Example:
     FFS_DRIVER=/Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed/ffs_headless \
         ./run_sandboxed.sh /Volumes/FFSTEST/_claude-test-ffs:/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2 python3 regression_test.py
 
-Not covered: GUI, FTP, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
+Not covered: GUI, real FTP servers, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
