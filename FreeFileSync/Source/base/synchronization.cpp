@@ -645,7 +645,9 @@ void checkPathRaceCondition(const BaseFolderPair& baseFolderP, const BaseFolderP
 //--------------------- data verification -------------------------
 void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 {
-    const int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    int fdFile = ::open(nativeFilePath.c_str(), O_WRONLY | O_APPEND | O_CLOEXEC);
+    if (fdFile == -1 && errno == EACCES) //e.g. read-only permissions copied from source file
+        fdFile = ::open(nativeFilePath.c_str(), O_RDONLY | O_CLOEXEC); //good enough for fsync() on Linux; still prefer write access: might be needed by network file systems
     if (fdFile == -1)
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot open file %x."), L"%x", fmtPath(nativeFilePath)), "open");
     ZEN_ON_SCOPE_EXIT(::close(fdFile));
