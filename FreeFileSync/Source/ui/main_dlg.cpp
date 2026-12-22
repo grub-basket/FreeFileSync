@@ -5090,18 +5090,18 @@ void MainDialog::onStartSync(wxCommandEvent& event)
 
 namespace
 {
-void appendInactive(ContainerObject& conObj, std::vector<FileSystemObject*>& inactiveItems)
+void appendInactive(ContainerObject& conObj, std::vector<std::weak_ptr<FileSystemObject>>& inactiveItems)
 {
     for (FilePair& file : conObj.files())
         if (!file.isActive())
-            inactiveItems.push_back(&file);
+            inactiveItems.push_back(file.weak_from_this());
     for (SymlinkPair& symlink : conObj.symlinks())
         if (!symlink.isActive())
-            inactiveItems.push_back(&symlink);
+            inactiveItems.push_back(symlink.weak_from_this());
     for (FolderPair& folder : conObj.subfolders())
     {
         if (!folder.isActive())
-            inactiveItems.push_back(&folder);
+            inactiveItems.push_back(folder.weak_from_this());
         appendInactive(folder, inactiveItems); //recurse
     }
 }
@@ -5153,7 +5153,7 @@ void MainDialog::startSyncForSelecction(const std::vector<FileSystemObject*>& se
     {
         //---------------------------------------------------------------
         //simulate partial sync by temporarily excluding all other items:
-        std::vector<FileSystemObject*> inactiveItems; //remember inactive (assuming a smaller number than active items)
+        std::vector<std::weak_ptr<FileSystemObject>> inactiveItems; //remember inactive (assuming a smaller number than active items)
         for (BaseFolderPair& baseFolder : asRange(folderCmp_))
             appendInactive(baseFolder, inactiveItems);
 
@@ -5170,9 +5170,10 @@ void MainDialog::startSyncForSelecction(const std::vector<FileSystemObject*>& se
         (
             setActiveStatus(true, folderCmp_);
 
-            //inactive items are expected to still exist after sync! => no need for FileSystemObject::ObjectId
-            for (FileSystemObject* fsObj : inactiveItems)
-            fsObj->setActive(false);
+            //inactive items may be gone after sync: e.g. parent folder was deleted externally since comparison
+            for (const std::weak_ptr<FileSystemObject>& objRef : inactiveItems)
+            if (const std::shared_ptr<FileSystemObject> fsObj = objRef.lock())
+                fsObj->setActive(false);
 
             filegrid::refresh(*m_gridMainL, *m_gridMainC, *m_gridMainR); //e.g. if user cancels confirmation popup
             m_gridOverview->Refresh();

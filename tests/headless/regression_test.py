@@ -358,6 +358,31 @@ def csv_export_quotes_special_characters():
         expect(got == [row], f"read back: {got}")
 
 
+def partial_sync(name, *more):
+    s = Scenario(name)
+    s.write("L/X/a.txt", "a"); s.write("L/X/b.txt", "excluded"); s.write("L/other.txt", "other")
+    main_dlg = "FreeFileSync/Source/ui/main_dlg.cpp"
+    (s.root / "partial_sync_extract.inc").write_text("namespace\n{\n" + cut(main_dlg, "//user expectations for partial sync:", "return output;") + "    return output;\n}\n}\n"
+                                                     + "namespace\n{\n" + cut(main_dlg, "void appendInactive(", "void MainDialog::setLastOperationLog("))
+    exe = compile_test(s, "partial_sync_test", ["-fsanitize=address"], engine=True)
+    return s, lambda cmd: run_exe(s, exe, s.L, s.R, "X", "X/b.txt", cmd, *more, ASAN_OPTIONS="detect_container_overflow=0")
+
+
+@test
+def sync_selection_of_vanished_folder():
+    """'Synchronize selection': excluded items that are destroyed because their folder is gone must not be accessed afterwards."""
+    s, run = partial_sync("partial-gone")
+    rc, out = run(f"mv '{s.L}/X' '{s.root}/X-aside'")
+    expect("DONE" in out and "AddressSanitizer" not in out, "access to destroyed item\n" + "\n".join(out.splitlines()[:40]))
+
+
+@test
+def sync_selection_restores_excluded_items():
+    s, run = partial_sync("partial-ok")
+    rc, out = run("true")
+    expect("DONE items=4 inactive=1" in out and s.tree("R") == {"X": "<dir>", "X/a.txt": "a"}, f"{s.tree('R')}\n" + out)
+
+
 def main():
     names = sys.argv[1:] or list(TESTS)
     failed = []
