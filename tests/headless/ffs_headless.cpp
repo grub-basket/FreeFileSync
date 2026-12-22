@@ -12,6 +12,13 @@
       hook=<regex>::<shell command>   run once, when a status or log line first matches (repeatable)
       cancel=<regex>               user-cancel when a status or log line first matches
       time=<epoch sec>             sync start time (used by versioning time stamps)
+      act=<action>                 what a user does in the GUI between compare and sync (repeatable, in order):
+          refilter:<exclude phrase>              change the filter without comparing again (applyFiltering)
+          exclude:<phrase>                       context menu "exclude via filter" (addHardFiltering)
+          delete:<L|R>:<rel path>[,<rel path>]   delete selected rows (deleteFiles; uses delete=recycler|permanent)
+          rename:<L|R>:<rel path>:<new name>     rename a row (renameItems)
+          copyto:<L|R>:<rel path>:<overwrite 0|1>:<target dir>   "Copy to..." with relative paths
+          dir:<l|r|->:<rel path>                 set the sync direction by hand
     Exit code: 0 ok, 1 finished with errors/warnings, 2 cancelled, 3 fatal                                                       */
 #include <iostream>
 #include <regex>
@@ -121,18 +128,33 @@ void printPlan(const ContainerObject& con)
     for (const FolderPair& d  : con.subfolders()) { line(d, "dir"); printPlan(d); }
 }
 
+FileSystemObject* findItem(ContainerObject& con, const std::string& relPath)
+{
+    FileSystemObject* found = nullptr;
+    auto test = [&](FileSystemObject& o)
+    {
+        if ((!o.isEmpty<SelectSide::left >() && utfTo<std::string>(o.getRelativePath<SelectSide::left >()) == relPath) ||
+            (!o.isEmpty<SelectSide::right>() && utfTo<std::string>(o.getRelativePath<SelectSide::right>()) == relPath)) found = &o;
+    };
+    for (FilePair& f    : con.files     ()) test(f);
+    for (SymlinkPair& l : con.symlinks  ()) test(l);
+    for (FolderPair& d  : con.subfolders()) { test(d); if (!found) found = findItem(d, relPath); }
+    return found;
+}
+
 SyncDirection dirOf(char c) { return c == 'l' ? SyncDirection::left : c == 'r' ? SyncDirection::right : SyncDirection::none; }
 }
 
 int main(int argc, char* argv[])
 {
-    std::map<std::string, std::string> a; Callback cb;
+    std::map<std::string, std::string> a; Callback cb; std::vector<std::string> actions;
     for (int i = 1; i < argc; ++i)
     {
         const std::string s = argv[i]; const size_t p = s.find('=');
         if (p == std::string::npos) { std::cerr << "bad argument: " << s << "\n"; return 3; }
         const std::string k = s.substr(0, p), v = s.substr(p + 1);
         if (k == "hook") { const size_t q = v.find("::"); cb.hooks.push_back({std::regex(v.substr(0, q)), v.substr(q + 2)}); }
+        else if (k == "act") actions.push_back(v);
         else a[k] = v;
     }
     auto get = [&](const std::string& k, const std::string& def) { const auto it = a.find(k); return it == a.end() ? def : it->second; };
@@ -176,6 +198,40 @@ int main(int argc, char* argv[])
         WarningDialogs warnings; std::unique_ptr<LockHolder> locks;
         FolderComparison folderCmp = compare(warnings, std::stoi(get("tolerance", "2")), nullptr, false, get("locks", "1") == "1", locks, extractCompareCfg(cfg), cb);
         for (auto& base : asRange(folderCmp)) printPlan(base);
+        for (const std::string& act : actions)
+        {
+            std::cout << "ACTION  " << act << std::endl;
+            const size_t p1 = act.find(':'); const std::string kind = act.substr(0, p1), rest = act.substr(p1 + 1);
+            auto part = [&](int n) { size_t b = 0; for (int i = 0; i < n; ++i) b = rest.find(':', b) + 1; return rest.substr(b, rest.find(':', b) - b); };
+            auto item = [&](const std::string& rel)
+            {
+                for (auto& base : asRange(folderCmp)) if (FileSystemObject* o = findItem(base, rel)) return o;
+                throw std::runtime_error("act: no such row: " + rel);
+            };
+            std::vector<FileSystemObject*> selL, selR; bool dummy = true;
+            if (kind == "refilter") { cfg.globalFilter.excludeFilter = filterText(rest); applyFiltering(folderCmp, cfg); }
+            else if (kind == "exclude") for (auto& base : asRange(folderCmp)) addHardFiltering(base, filterText(rest));
+            else if (kind == "dir") setSyncDirectionRec(dirOf(part(0)[0]), *item(part(1)));
+            else if (kind == "delete")
+            {
+                const std::string list = part(1);
+                for (size_t b = 0; b < list.size();) { size_t e = list.find(',', b); if (e == std::string::npos) e = list.size(); (part(0) == "L" ? selL : selR).push_back(item(list.substr(b, e - b))); b = e + 1; }
+                deleteFiles(selL, selR, extractDirectionCfg(folderCmp, cfg), del == "recycler", dummy, cb);
+            }
+            else if (kind == "rename")
+            {
+                (part(0) == "L" ? selL : selR).push_back(item(part(1)));
+                const std::vector<Zstring> names{utfTo<Zstring>(part(2))}, none;
+                renameItems(selL, selL.empty() ? none : names, selR, selR.empty() ? none : names, extractDirectionCfg(folderCmp, cfg), cb);
+            }
+            else if (kind == "copyto")
+            {
+                const std::vector<const FileSystemObject*> one{item(part(1))}, none;
+                copyToAlternateFolder(part(0) == "L" ? one : none, part(0) == "L" ? none : one, utfTo<Zstring>(part(3)), true /*keepRelPaths*/, part(2) == "1", warnings, cb);
+            }
+            else throw std::runtime_error("unknown action: " + act);
+            for (auto& base : asRange(folderCmp)) printPlan(base);
+        }
         if (get("plan", "0") != "1" && !folderCmp.empty())
             synchronize(startTime, get("verify", "0") == "1", false, get("perms", "0") == "1", get("failsafe", "1") == "1", false, extractSyncCfg(cfg), folderCmp, warnings, cb);
         std::cout << "STATS   items=" << cb.itemsDone << "/" << cb.itemsTotal << " bytes=" << cb.bytesDone << "/" << cb.bytesTotal << std::endl;
