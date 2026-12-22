@@ -297,6 +297,316 @@ def cancelled_archive_keeps_previous_version():
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
 
 
+# ------------------------------------------------ database-2: overwrite fails after the old target was deleted ------------------------------------------------
+def reverted_change(s, name="x.bin", megabytes=0, **opts):
+    """x is in sync, then changed on the right; the caller syncs with act=dir:r to bring back the old left version"""
+    t = now() - 5000
+    if megabytes:
+        s.write_big(f"L/{name}", megabytes, t)
+    else:
+        s.write(f"L/{name}", "good old version", t)
+    s.write("L/other.txt", "o", t)
+    r = s.run(**opts)
+    expect((s.R / name).exists() and "errors=0" in r.out, "test setup: first sync failed", r)
+    s.write(f"R/{name}", "unwanted change", t + 1000)
+
+
+def source_survives_next_sync(s, r1, name="x.bin", **opts):
+    expect((s.L / name).exists() and not (s.R / name).exists(), "test setup: the overwrite should have failed after the target was deleted", r1)
+    r2 = s.run(delete="permanent", **opts)
+    expect((s.L / name).exists(), "the failed overwrite was taken for a deletion by the user: the only copy left was deleted\n" + r1.out + "-------- next sync:", r2)
+    expect((s.R / name).exists(), "the file was not copied again", r2)
+
+
+@test
+def db2_cancelled_direct_copy():
+    s = Scenario("db2-cancel")
+    reverted_change(s, megabytes=1500)
+    r = s.run("act=dir:r:x.bin", "hook=LOG Updating file::sleep 0.1", "cancel=STATUS Updating file", failsafe=0, delete="permanent")
+    expect(r.rc == 2, "test setup: should have been cancelled", r)
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_failed_direct_copy():
+    """The source can't be read for a moment (locked, network drop)."""
+    s = Scenario("db2-fail")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
+    os.chmod(s.L / "x.bin", 0o644)
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_failed_direct_copy_versioning():
+    s = Scenario("db2-fail-versioning")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="versioning", versdir=s.root / "V")
+    os.chmod(s.L / "x.bin", 0o644)
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_failed_rename_after_deletion():
+    """Fail-safe copy: the temporary file is complete, the old target is deleted, then the rename fails.
+    macOS only: an inherited ACL makes new files undeletable and unrenamable, while the older target can still be deleted."""
+    s = Scenario("db2-rename")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod +a 'everyone deny delete,file_inherit' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}' '{s.R}'/*", delete="permanent")
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_cancel_during_verify():
+    s = Scenario("db2-verify")
+    reverted_change(s, megabytes=600)
+    r = s.run("act=dir:r:x.bin", "cancel=LOG Verifying", verify=1, delete="permanent")
+    if (s.R / "x.bin").exists():
+        return  # verified before the old target was deleted: nothing to recover from
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_cancel_during_verify_direct_copy():
+    s = Scenario("db2-verify-direct")
+    reverted_change(s, megabytes=600)
+    r = s.run("act=dir:r:x.bin", "cancel=LOG Verifying", verify=1, failsafe=0, delete="permanent")
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_failed_symlink_overwrite():
+    s = Scenario("db2-link")
+    t = now() - 5000
+    (s.L / "ln").symlink_to("good")
+    os.utime(s.L / "ln", (t, t), follow_symlinks=False)
+    s.write("L/other.txt", "o", t)
+    s.run(symlinks="link")
+    expect((s.R / "ln").is_symlink(), "test setup")
+    s.remove("R/ln")
+    (s.R / "ln").symlink_to("unwanted")
+    r = s.run("act=dir:r:ln", f"hook=PHASE 3::chmod +a 'everyone deny add_file' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}'", symlinks="link", delete="permanent")
+    expect((s.L / "ln").is_symlink() and not (s.R / "ln").is_symlink(), "test setup: the overwrite should have failed after the deletion", r)
+    r2 = s.run(symlinks="link", delete="permanent")
+    expect((s.L / "ln").is_symlink(), "the surviving link was deleted\n" + r.out, r2)
+
+
+@test
+def db2_killed_during_direct_copy():
+    """Crash or power loss in the middle of a direct copy: the truncated target must not replace the good source."""
+    s = Scenario("db2-kill")
+    reverted_change(s, megabytes=1500)
+    r = s.run("act=dir:r:x.bin", "hook=LOG Updating file::sleep 0.1; kill -9 $PPID", failsafe=0, delete="permanent", locks=0)
+    size = (s.R / "x.bin").stat().st_size if (s.R / "x.bin").exists() else -1
+    r2 = s.run(delete="permanent", locks=0)
+    expect((s.L / "x.bin").exists() and (s.L / "x.bin").stat().st_size == 1500 << 20,
+           f"the good source was lost (right side after the crash: {size} bytes)\n" + r.out, r2)
+
+
+@test
+def db2_control_ordinary_update_is_a_conflict_afterwards():
+    """If the source itself was changed, the next sync must not delete anything (already true today)."""
+    s = Scenario("db2-ordinary")
+    s.write("L/x.bin", "v1", now() - 5000)
+    s.run()
+    s.write("L/x.bin", "v2!", now() - 1000)
+    r = s.run(f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
+    os.chmod(s.L / "x.bin", 0o644)
+    expect(not (s.R / "x.bin").exists(), "test setup", r)
+    r = s.run(delete="permanent")
+    expect(s.read("L/x.bin") == "v2!", "source lost", r)
+
+
+@test
+def db2_control_retry_after_deletion_ends_in_sync():
+    """The second attempt succeeds: the database must know the item afterwards (a deletion on the right is then propagated)."""
+    s = Scenario("db2-retry")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", f"hook=^ERROR::chmod 644 '{s.L}/x.bin'",
+              failsafe=0, delete="permanent", onerror="retry:2")
+    expect(s.read("R/x.bin") == "good old version", "retry failed", r)
+    s.remove("R/x.bin")
+    r = s.run(delete="permanent")
+    expect(not (s.L / "x.bin").exists(), "a real deletion is not propagated any more", r)
+
+
+# ------------------------------------------------ database-3: names that differ in case only ------------------------------------------------
+def case_insensitive_target(s):
+    s.R = other_volume(s)
+    (s.R.parent / (s.R.name + "-Probe")).mkdir()
+    expect((s.R.parent / (s.R.name + "-pROBE")).exists(), "FFS_TEST_VOL2 must be case-insensitive")
+
+
+def case_scenario(name):
+    """left: case-sensitive, right: case-insensitive"""
+    s = Scenario(name)
+    s.write("L/Docs/a.txt", "a", now() - 5000)
+    s.write("L/docs/b.txt", "b", now() - 5000)
+    expect(len(list(s.L.iterdir())) == 2, "FFS_TEST_BASE must be case-sensitive")
+    case_insensitive_target(s)
+    return s
+
+
+@test
+def db3_case_variant_folders_are_reported():
+    s = case_scenario("db3-report")
+    r = s.run()  # one warning is always there: "database file is not available"
+    expect("errors=0 warnings=1" not in r.out, "two folders were merged into one without a word", r)
+
+
+@test
+def db3_case_variant_folders_survive_the_next_syncs():
+    s = case_scenario("db3-twice")
+    out = "".join(s.run(delete="permanent").out + "-------- next sync:\n" for _ in range(3))
+    expect({"Docs/a.txt", "docs/b.txt"} <= set(s.tree("L")), f"source tree was restructured: {sorted(s.tree('L'))}\n" + out)
+
+
+@test
+def db3_filtered_file_in_case_variant_folder_survives():
+    s = case_scenario("db3-filter")
+    s.write("L/docs/private.key", "never copied anywhere")
+    out = "".join(s.run(exclude="*.key", delete="permanent").out + "-------- next sync:\n" for _ in range(2))
+    expect((s.L / "docs/private.key").exists(), "an excluded file without any other copy was deleted\n" + out)
+
+
+@test
+def db3_changed_file_in_case_variant_folder_survives():
+    s = case_scenario("db3-change")
+    s.run(delete="permanent")
+    s.write("L/docs/b.txt", "changed b")
+    s.write("L/docs/new.txt", "new")
+    out = "".join(s.run(delete="permanent").out + "-------- next sync:\n" for _ in range(3))
+    expect({"changed b", "new", "a"} <= set(s.tree("L").values()), f"content lost: {s.tree('L')}\n" + out)
+
+
+@test
+def db3_case_variant_files_are_kept():
+    s = Scenario("db3-files")
+    s.write("L/A.txt", "upper", now() - 5000)
+    s.write("L/a.txt", "lower", now() - 5000)
+    case_insensitive_target(s)
+    out = "".join(s.run(delete="permanent").out + "-------- next sync:\n" for _ in range(3))
+    expect((s.L / "A.txt").exists() and (s.L / "a.txt").exists(), "a file was lost\n" + out)
+    expect((s.L / "A.txt").read_text() == "upper" and (s.L / "a.txt").read_text() == "lower", "a file was lost\n" + out)
+    expect("errors=0" not in out.split("-------- next")[0], "no error reported\n" + out)
+
+
+@test
+def db3_control_folder_created_meanwhile_is_still_accepted():
+    """forum topic 5266: someone else created the folder after the comparison (must keep working)"""
+    s = Scenario("db3-meanwhile")
+    s.write("L/d1/x.txt", "x")
+    s.write("L/d2/y.txt", "y")
+    r = s.run(f"hook=LOG Creating folder .*d1::mkdir '{s.R}/d2'")
+    expect("errors=0" in r.out and s.read("R/d2/y.txt") == "y", "should be accepted", r)
+
+
+# ------------------------------------------------ database-5: names with broken UTF-8 ------------------------------------------------
+def latin1_env():
+    """macOS file systems refuse such names, so a small library shows '%E9' on disk as byte 0xE9 to the engine (see latin1_names.c)"""
+    lib = os.environ.get("FFS_LATIN1_LIB", "/Volumes/RAMDisk/_claude-test-ffs-data-safety/db/latin1_names.dylib")
+    expect(Path(lib).exists(), "build latin1_names.c first")
+    return {"DYLD_INSERT_LIBRARIES": lib}
+
+
+@test
+def db5_different_broken_names_are_different_files():
+    s = Scenario("db5-pair")
+    s.write("L/caf%E9.txt", "e acute", now() - 1000)
+    s.write("R/caf%E8.txt", "e grave, only copy", now() - 5000)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect("e grave, only copy" in s.tree("R").values(), f"one file replaced a different one: {s.tree('R')}", r)
+
+
+@test
+def db5_same_size_and_time_is_not_equal():
+    s = Scenario("db5-equal")
+    t = now() - 5000
+    s.write("L/caf%E9.txt", "aaaa", t)
+    s.write("R/caf%E8.txt", "bbbb", t)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect(not r.has(r"PLAN    equal file"), "two different files are called equal", r)
+
+
+@test
+def db5_later_sync_with_database_is_safe():
+    """With a database both files are new, so today this is a conflict already: nothing may be lost."""
+    s = Scenario("db5-db")
+    s.write("L/o.txt", "o", now() - 5000)
+    s.run(env=latin1_env())
+    s.write("L/caf%E9.txt", "e acute", now() - 1000)
+    s.write("R/caf%E8.txt", "e grave, only copy", now() - 5000)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect("e grave, only copy" in s.tree("R").values() and "e acute" in s.tree("L").values(), "one file replaced a different one", r)
+
+
+@test
+def db5_different_broken_folder_names_are_different_folders():
+    s = Scenario("db5-dir")
+    s.write("L/caf%E9/f.txt", "e acute", now() - 1000)
+    s.write("R/caf%E8/f.txt", "e grave, only copy", now() - 5000)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect("e grave, only copy" in s.tree("R").values(), f"one folder was merged into a different one: {s.tree('R')}", r)
+
+
+@test
+def db5_control_same_broken_name_still_matches():
+    s = Scenario("db5-same")
+    s.write("L/caf%E9.txt", "new", now() - 1000)
+    s.write("R/caf%E9.txt", "old", now() - 5000)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect(r.has("overwrite-right") and s.read("R/caf%E9.txt") == "new", "files with the same name must be matched", r)
+
+
+# ------------------------------------------------ database-6: symlink handling ------------------------------------------------
+@test
+def db6_follow_to_exclude_keeps_the_copy():
+    s = Scenario("db6-mode")
+    s.write("ext/f.txt", "f")
+    (s.L / "data").symlink_to("../ext")
+    s.write("L/o.txt", "o")
+    s.run(symlinks="follow")
+    expect(s.read("R/data/f.txt") == "f", "test setup")
+    r = s.run(symlinks="exclude", delete="permanent")
+    expect(s.read("R/data/f.txt") == "f", "excluding symlinks deleted the copy on the other side", r)
+
+
+@test
+def db6_file_link_follow_to_exclude_keeps_the_copy():
+    s = Scenario("db6-file")
+    s.write("ext/f.txt", "f")
+    (s.L / "f.txt").symlink_to("../ext/f.txt")
+    s.write("L/o.txt", "o")
+    s.run(symlinks="follow")
+    r = s.run(symlinks="exclude", delete="permanent")
+    expect(s.read("R/f.txt") == "f", "excluding symlinks deleted the copy on the other side", r)
+
+
+@test
+def db6_folder_replaced_by_link_keeps_the_copy():
+    """Same mode all the time (exclude is the default): the user moves a folder to another disk and leaves a link behind."""
+    s = Scenario("db6-moved")
+    s.write("L/data/f.txt", "f")
+    s.write("L/o.txt", "o")
+    s.run()
+    os.rename(s.L / "data", s.root / "elsewhere")
+    (s.L / "data").symlink_to("../elsewhere")
+    r = s.run(delete="permanent")
+    expect(s.read("R/data/f.txt") == "f", "an excluded link counts as a deleted folder", r)
+
+
+@test
+def db6_control_name_filter_keeps_the_copy():
+    s = Scenario("db6-filter")
+    s.write("L/data/f.txt", "f")
+    s.write("L/o.txt", "o")
+    s.run()
+    r = s.run(exclude="/data", delete="permanent")
+    expect(s.read("R/data/f.txt") == "f" and s.read("L/data/f.txt") == "f", "an excluded folder was changed", r)
+
+
 def main():
     names = sys.argv[1:] or list(TESTS)
     failed = []
