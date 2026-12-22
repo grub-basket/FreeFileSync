@@ -657,6 +657,21 @@ std::vector<SharedRef<BaseFolderPair>> ComparisonBuffer::compareByContent(const 
 Zstring getCanonicalName(const Zstring& itemName) { return trimCpy(getUpperCase(itemName)); }
 
 
+//broken UTF encoding is mapped to the Unicode replacement character U+FFFD during normalization => *different* names may look the same!
+bool matchOnlyByReplacementChar(const Zstring& itemNameL, const Zstring& itemNameR) //precondition: names are equal after getCanonicalName()
+{
+    if (itemNameL == itemNameR)
+        return false;
+
+    auto haveReplacement = [replacementChar = utfTo<Zstring>("\xEF\xBF\xBD")](const Zstring& itemName)
+    {
+        return contains(getUnicodeNormalForm(replaceCpy(itemName, replacementChar, Zstr('?'))), replacementChar); //ignore if already part of the name
+    };
+    return getAsciiUpperCase(trimCpy(itemNameL)) != getAsciiUpperCase(trimCpy(itemNameR)) && //upper/lower case can't be compared reliably beyond ASCII
+           (haveReplacement(itemNameL) || haveReplacement(itemNameR));
+}
+
+
 Zstring getCanonicalRelPath(const Zstring& relPath)
 {
     Zstring output;
@@ -833,6 +848,9 @@ void matchFolders(const MapType& mapLeft, const MapType& mapRight, ProcessLeftOn
 
         if (equalCountL == 1 && equalCountR == 1) //we have a match
         {
+            if (matchOnlyByReplacementChar(it[0].ref->first, it[1].ref->first))
+                return false;
+
             if (it->side == SelectSide::left)
                 bo(*it[0].ref, *it[1].ref);
             else

@@ -1320,6 +1320,34 @@ def db5_control_same_broken_name_still_matches():
     expect(r.has("overwrite-right") and s.read("R/caf%E9.txt") == "new", "files with the same name must be matched", r)
 
 
+@test
+def db5_control_broken_name_differing_in_case_still_matches():
+    s = Scenario("db5-case")
+    s.write("L/CAF%E9.txt", "new", now() - 1000)
+    s.write("R/caf%E9.txt", "old", now() - 5000)
+    r = s.run(env=latin1_env(), delete="permanent")
+    expect(len([f for f in s.tree("R").values() if f == "new"]) == 1 and "old" not in s.tree("R").values(), "should be the same file", r)
+
+
+@test
+def db5_control_genuine_replacement_character():
+    """U+FFFD itself is a valid character: different Unicode normal forms must still match."""
+    s = Scenario("db5-genuine")
+    s.write("L/\ufffd e\u0301.txt", "new", now() - 1000)
+    s.write("R/\ufffd \u00e9.txt", "old", now() - 5000)
+    r = s.run(delete="permanent")
+    expect(list(s.tree("R").values()) == ["new"], f"should be the same file: {s.tree('R')}", r)
+
+
+@test
+def db5_mirror_does_not_overwrite_a_different_file():
+    s = Scenario("db5-mirror")
+    s.write("L/caf%E9.txt", "e acute", now() - 1000)
+    s.write("R/caf%E8.txt", "e grave", now() - 5000)
+    r = s.run(env=latin1_env(), variant="mirror", delete="permanent")
+    expect("e grave" in s.tree("R").values() and r.has("used by more than one item"), "should be left alone as a conflict", r)
+
+
 # ------------------------------------------------ database-6: symlink handling ------------------------------------------------
 @test
 def db6_follow_to_exclude_keeps_the_copy():
