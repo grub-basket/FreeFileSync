@@ -316,6 +316,25 @@ def failing_system_call(s, code):
 
 
 @test
+def folder_permissions_that_cannot_be_copied_are_an_error():
+    s = Scenario("folder-perms")
+    s.write("L/private/a.txt", "x")
+    env = failing_system_call(s, """
+        static int myChown(const char* path, uid_t uid, gid_t gid)
+        {
+            const char* folder = strstr(path, "/R/private");
+            if (folder && !strcmp(folder, "/R/private")) { errno = EPERM; return -1; }
+            return chown(path, uid, gid);
+        }
+        REPLACE(myChown, chown)""")
+    r = s.run(env=env, perms=1, **MIRROR)
+    expect("errors=0" not in r.out, "folder was created with the wrong permissions, but no error was reported", r)
+    expect(not (s.R / "private").exists(), "folder with the wrong permissions left behind", r)
+    r = s.run(perms=1, **MIRROR)
+    expect(s.read("R/private/a.txt") == "x" and "errors=0" in r.out, "next sync should work", r)
+
+
+@test
 def failed_close_is_not_repeated():
     """After close() has failed the descriptor is gone: closing it again may hit a file that another thread has just opened."""
     s = Scenario("close-fails")

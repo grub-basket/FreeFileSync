@@ -595,6 +595,10 @@ private:
 
         zen::createDirectory(targetPathNative); //throw FileError, ErrorTargetExisting
 
+        //[!] don't leave a folder with wrong permissions behind: caller considers an existing folder as success!
+        ZEN_ON_SCOPE_FAIL(try { zen::removeDirectoryPlain(targetPathNative); }
+                              catch (const FileError& e) { logExtraError(e.toString()); });
+
         try
         {
             copyDirectoryAttributes(sourcePathNative, targetPathNative); //throw FileError
