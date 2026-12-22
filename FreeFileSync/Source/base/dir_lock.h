@@ -16,7 +16,7 @@ namespace fff
     - recursive locking supported, even with alternate lockfile names, e.g. via symlinks, network mounts, case-differences etc.
     - ownership shared between all object instances refering to a specific lock location(= GUID)
     - can be copied safely and efficiently! (ref-counting)
-    - detects and resolves abandoned locks (instantly if lock is associated with local pc, else after 30 seconds)
+    - detects and resolves abandoned locks (no life signs for 12 seconds, or 8 seconds if lock is associated with a crashed process of the local pc)
     - temporary locks created during abandoned lock resolution keep "lockFilePath"'s extension
     - race-free (Windows, almost on Linux(NFS))
     - NOT thread-safe! (1. global LockAdmin 2. locks for directory aliases should be created sequentially to detect duplicate locks!)         */

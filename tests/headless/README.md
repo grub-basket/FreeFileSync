@@ -11,6 +11,8 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
   `config_test.py [test name ...]` uses it to test configuration files: migration of old formats, merging, `GlobalSettings.xml`.
 - `ftp_test.cpp` has the FTP tests: a fake server on 127.0.0.1 that copies the reply texts of vsftpd and Pure-FTPd. It needs a driver built with `FFS_BUILD_FTP=1`
   (use a separate output dir) and `FFS_SANDBOX_LOCALHOST=1` for `run_sandboxed.sh`; see the comment at the top of the file.
+- `lock_test.py [test name ...]` tests the directory locks (`dir_lock.cpp`) with hand-made lock files and suspended processes; takes about three minutes.
+- `monitor_test.cpp` tests when RealTimeSync starts its command (`RealTimeSync/monitor.cpp`), with a fake folder watcher; see its header for the build command and the test names.
 
 Settings (environment variables):
 
