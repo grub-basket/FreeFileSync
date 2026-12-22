@@ -1668,8 +1668,21 @@ void readConfig(const XmlIn& in, GlobalConfig& cfg, int formatVer)
 
 
 template <class ConfigType>
-std::pair<ConfigType, std::wstring /*warningMsg*/> parseConfig(const XmlDoc& doc, const Zstring& filePath, int currentXmlFormatVer) //noexcept
+std::pair<ConfigType, std::wstring /*warningMsg*/> parseConfig(const XmlDoc& doc, const Zstring& filePath, const char* expectedCfgType, int currentXmlFormatVer) //throw FileError
 {
+    const std::string cfgType = [&]
+    {
+        if (doc.root().getName() == "FreeFileSync")
+        {
+            std::string type;
+            if (doc.root().getAttribute("XmlType", type))
+                return type;
+        }
+        return std::string();
+    }();
+    if (cfgType != expectedCfgType)
+        throw FileError(replaceCpy(_("File %x does not contain a valid configuration."), L"%x", fmtPath(filePath)));
+
     int formatVer = 0;
     /*bool success =*/ doc.root().getAttribute("XmlFormat", formatVer);
 
@@ -1698,22 +1711,7 @@ std::pair<ConfigType, std::wstring /*warningMsg*/> parseConfig(const XmlDoc& doc
 template <class ConfigType>
 std::pair<ConfigType, std::wstring /*warningMsg*/> readConfig(const Zstring& filePath, const char* expectedCfgType, int currentXmlFormatVer) //throw FileError
 {
-    XmlDoc doc = loadXml(filePath); //throw FileError
-
-    const std::string cfgType = [&]
-    {
-        if (doc.root().getName() == "FreeFileSync")
-        {
-            std::string type;
-            if (doc.root().getAttribute("XmlType", type))
-                return type;
-        }
-        return std::string();
-    }();
-    if (cfgType != expectedCfgType)
-        throw FileError(replaceCpy(_("File %x does not contain a valid configuration."), L"%x", fmtPath(filePath)));
-
-    return parseConfig<ConfigType>(doc, filePath, currentXmlFormatVer);
+    return parseConfig<ConfigType>(loadXml(filePath), filePath, expectedCfgType, currentXmlFormatVer); //throw FileError
 }
 }
 
@@ -2150,9 +2148,6 @@ namespace
 //returns new file path
 Zstring renameBrokenConfig(const Zstring& filePath) //throw FileError
 {
-    [[maybe_unused]] const std::string content = getFileContent(filePath, nullptr /*notifyUnbufferedIO*/); //throw FileError
-    //=> file can be read, so it's the content that is broken; otherwise the error may be temporary: don't touch!
-
     for (int i = 1;; ++i)
         try
         {
@@ -2179,6 +2174,15 @@ std::optional<GlobalConfig> tryReadGlobalConfig(const Zstring& filePath, std::ws
     {
         try
         {
+            //the error may be temporary => read again: the file is broken only if it's the *content* that can't be parsed
+            const std::string content = getFileContent(filePath, nullptr /*notifyUnbufferedIO*/); //throw FileError
+            try
+            {
+                return parseConfig<GlobalConfig>(parseXml(content), filePath, "GLOBAL", XML_FORMAT_GLOBAL_CFG).first; //throw XmlParsingError, FileError
+            }
+            catch (XmlParsingError&) {}
+            catch (FileError&) {} //valid XML, but no global settings
+
             const Zstring filePathNew = renameBrokenConfig(filePath); //throw FileError
 
             errorMsg = e.toString() + L"\n\n" + replaceCpy(replaceCpy(_("Moving file %x to %y"), L"%x", fmtPath(filePath)), L"%y", fmtPath(filePathNew));
@@ -2311,15 +2315,10 @@ void fff::saveGlobalConfigGui(GlobalConfig cfg, const std::vector<ConfigFileItem
                 if (itemOld && item.backColor == itemOld->backColor)
                     item.backColor = itemNow->backColor;
             }
-            else if (itemOld) //-> removed by other GUI instance: respect user's decision unless still in use
-            {
-                const std::vector<Zstring>& lastUsed = cfg.mainDlg.config.lastUsedFiles;
-
-                const bool inUse = stats.startTime != statsOld.startTime || !equalIgnoreStartTime(stats, statsOld) ||
-                                   std::any_of(lastUsed.begin(), lastUsed.end(), [&](const Zstring& filePath) { return equalNativePath(filePath, item.cfgFilePath); });
-                if (!inUse)
-                    continue;
-            }
+            //else: keep, even if removed by the user in another GUI instance: can't be distinguished from
+            //- MainDialog::cfgHistoryRemoveObsolete() of another instance while the drive was offline
+            //- broken settings file replaced by default settings: see tryReadGlobalConfig()
+            //=> showing a removed item again is the lesser evil compared to losing color, last sync time and log
 
             historyMerged.push_back(item);
         }

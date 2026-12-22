@@ -12,7 +12,7 @@
 
 namespace rts
 {
-DEFINE_NEW_FILE_ERROR(ErrorCommandCancelled) //user stopped the command => no automatic retry
+DEFINE_NEW_FILE_ERROR(ErrorCommandCancelled) //stopped by the user, or by FreeFileSync at the first error => automatic retry, but not soon
 
 void monitorDirectories(const std::vector<Zstring>& folderPathPhrases,
                         //non-formatted paths that yet require call to getFormattedDirectoryName(); empty directories must be checked by caller!
