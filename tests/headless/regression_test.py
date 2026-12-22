@@ -832,23 +832,42 @@ def failing_system_call(s, code):
     return {"DYLD_INSERT_LIBRARIES": str(lib)}
 
 
+def failing_chown(s, folder):
+    """e.g. source folder is owned by root, but the sync isn't started by root"""
+    return failing_system_call(s, """
+        static int myChown(const char* path, uid_t uid, gid_t gid)
+        {
+            const char* folder = strstr(path, "%s");
+            if (folder && !strcmp(folder, "%s")) { errno = EPERM; return -1; }
+            return chown(path, uid, gid);
+        }
+        REPLACE(myChown, chown)""" % (folder, folder))
+
+
 @test
 def folder_permissions_that_cannot_be_copied_are_an_error():
     s = Scenario("folder-perms")
     s.write("L/private/a.txt", "x")
-    env = failing_system_call(s, """
-        static int myChown(const char* path, uid_t uid, gid_t gid)
-        {
-            const char* folder = strstr(path, "/R/private");
-            if (folder && !strcmp(folder, "/R/private")) { errno = EPERM; return -1; }
-            return chown(path, uid, gid);
-        }
-        REPLACE(myChown, chown)""")
+    s.write("L/private/sub/b.txt", "y")
+    env = failing_chown(s, "/R/private")
     r = s.run(env=env, perms=1, **MIRROR)
-    expect("errors=0" not in r.out, "folder was created with the wrong permissions, but no error was reported", r)
-    expect(not (s.R / "private").exists(), "folder with the wrong permissions left behind", r)
-    r = s.run(perms=1, **MIRROR)
-    expect(s.read("R/private/a.txt") == "x" and "errors=0" in r.out, "next sync should work", r)
+    expect("errors=1 " in r.out + " ", "folder was created with the wrong permissions: should be reported exactly once", r)
+    expect(s.tree("R") == s.tree("L"), f"content of the folder was not copied: {s.tree('R')}", r)
+    r = s.run(env=env, perms=1, **MIRROR)
+    expect(s.tree("R") == s.tree("L") and "errors=0" in r.out, "next sync should have nothing to do", r)
+
+
+@test
+def base_folder_permissions_that_cannot_be_copied_are_an_error():
+    s = Scenario("base-folder-perms")
+    s.write("L/a.txt", "x")
+    s.write("L/sub/b.txt", "y")
+    env = failing_chown(s, "/R/new")
+    r = s.run(right=s.R / "new", env=env, perms=1, **MIRROR)
+    expect("errors=1 " in r.out + " ", "base folder was created with the wrong permissions: should be reported exactly once", r)
+    expect(s.tree("R/new") == s.tree("L"), f"folder pair was skipped: {s.tree('R/new')}", r)
+    r = s.run(right=s.R / "new", env=env, perms=1, **MIRROR)
+    expect(s.tree("R/new") == s.tree("L") and "errors=0" in r.out, "next sync should have nothing to do", r)
 
 
 @test

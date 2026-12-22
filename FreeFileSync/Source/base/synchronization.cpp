@@ -722,8 +722,8 @@ void copySymlink(const AbstractPath& sourcePath, const AbstractPath& targetPath,
 { parallelScope([sourcePath, targetPath, copyFilePermissions] { AFS::copySymlink(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
 
 inline
-void copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, std::mutex& singleThread) //throw FileError
-{ parallelScope([sourcePath, targetPath, copyFilePermissions] { return AFS::copyNewFolder(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
+std::optional<FileError> copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, std::mutex& singleThread) //throw FileError
+{ return parallelScope([sourcePath, targetPath, copyFilePermissions] { return AFS::copyNewFolder(sourcePath, targetPath, copyFilePermissions); /*throw FileError*/ }, singleThread); }
 
 inline
 void removeFilePlain(const AbstractPath& filePath, std::mutex& singleThread) //throw FileError
@@ -2230,10 +2230,11 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
             if (parallel::itemExists(folder.getAbstractPath<sideSrc>(), singleThread_)) //throw FileError
             {
                 AsyncItemStatReporter statReporter(1, 0, acb_);
+                std::optional<FileError> errorPermissions;
                 try
                 {
                     //already existing: fail
-                    parallel::copyNewFolder(folder.getAbstractPath<sideSrc>(), targetPath, copyFilePermissions_, singleThread_); //throw FileError
+                    errorPermissions = parallel::copyNewFolder(folder.getAbstractPath<sideSrc>(), targetPath, copyFilePermissions_, singleThread_); //throw FileError
                 }
                 catch (FileError&)
                 {
@@ -2258,6 +2259,9 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
                 //update FolderPair
                 folder.setSyncedTo<sideTrg>(false, //isSymlinkTrg
                                             folder.isFollowedSymlink<sideSrc>());
+
+                if (errorPermissions) //log only; no popup: folder exists => continue with child items
+                    acb_.logMessage(errorPermissions->toString(), PhaseCallback::MsgType::error); //throw ThreadStopRequest
             }
             else //source deleted meanwhile...
             {
@@ -2473,6 +2477,7 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
             const AbstractPath folderPath = baseFolder.getAbstractPath<side>();
             constexpr SelectSide sideSrc = getOtherSide<side>;
 
+            std::optional<FileError> errorPermissions;
             const std::wstring errMsg = tryReportingError([&]
             {
                 if (baseFolder.getFolderStatus<sideSrc>() == BaseFolderStatus::existing) //copy file permissions
@@ -2486,7 +2491,7 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
                                                    AFS::supportPermissionCopy(sourcePath, parentPath ? *parentPath : folderPath); //throw FileError
                     //folderPath is not yet existing => check parent folder
 
-                    AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
+                    errorPermissions = AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
                 }
                 else
                     AFS::createFolderIfMissingRecursion(folderPath); //throw FileError
@@ -2494,6 +2499,9 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
 
                 baseFolder.setFolderStatus<side>(BaseFolderStatus::existing); //update our model!
             }, callback); //throw X
+
+            if (errorPermissions) //log only; no popup: folder exists => continue with child items
+                callback.logMessage(errorPermissions->toString(), PhaseCallback::MsgType::error); //throw X
 
             return errMsg.empty();
         }
