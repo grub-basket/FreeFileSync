@@ -92,7 +92,7 @@ FilterConfig mergeFilterConfig(const FilterConfig& global, const FilterConfig& l
     //hard filter
     if (NameFilter::isNull(local.includeFilter, Zstring())) //fancy way of checking for "*" include
         out.includeFilter = global.includeFilter;
-    //else : if both global and local include filters are set, only local filter is preserved
+    //else : if both global and local include filters are set, only local filter is preserved => see haveIncludeFilterConflict()
 
     out.excludeFilter = trimCpy(trimCpy(global.excludeFilter) + Zstr("\n\n") + trimCpy(local.excludeFilter));
 
@@ -137,6 +137,15 @@ FilterConfig mergeFilterConfig(const FilterConfig& global, const FilterConfig& l
 }
 
 
+//"items matching global *and* local include filter" cannot be expressed by a single filter
+bool haveIncludeFilterConflict(const FilterConfig& global, const FilterConfig& local)
+{
+    return !NameFilter::isNull(global.includeFilter, Zstring()) &&
+           !NameFilter::isNull(local .includeFilter, Zstring()) &&
+           trimCpy(global.includeFilter) != trimCpy(local.includeFilter);
+}
+
+
 inline
 bool effectivelyEmpty(const LocalPairConfig& lpc)
 {
@@ -146,8 +155,10 @@ bool effectivelyEmpty(const LocalPairConfig& lpc)
 }
 
 
-FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs)
+FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs, std::wstring& warningMsg)
 {
+    warningMsg.clear();
+
     assert(!guiCfgs.empty());
     if (guiCfgs.empty())
         return FfsGuiConfig();
@@ -157,6 +168,8 @@ FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs)
 
     //merge folder pair config
     std::vector<LocalPairConfig> mergedCfgs;
+
+    std::vector<std::pair<const FfsGuiConfig*, std::vector<LocalPairConfig>>> pairsByCfg;
 
     for (const FfsGuiConfig& guiCfg : guiCfgs)
     {
@@ -170,6 +183,20 @@ FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs)
             if (!effectivelyEmpty(lpc))
                 tmpCfgs.push_back(lpc);
 
+        if (!tmpCfgs.empty())
+            pairsByCfg.emplace_back(&guiCfg, std::move(tmpCfgs));
+    }
+
+    //same global filter everywhere? => keep as is: merging into local filters is not always possible without changing the meaning
+    const bool keepGlobalFilter = !pairsByCfg.empty() &&
+                                  pairsByCfg[0].first->mainCfg.globalFilter != FilterConfig() &&
+                                  std::all_of(pairsByCfg.begin(), pairsByCfg.end(), [&](const auto& item)
+    { return item.first->mainCfg.globalFilter == pairsByCfg[0].first->mainCfg.globalFilter; });
+
+    for (auto& [guiCfgPtr, tmpCfgs] : pairsByCfg)
+    {
+        const FfsGuiConfig& guiCfg = *guiCfgPtr;
+
         //move all configuration down to item level
         for (LocalPairConfig& lpc : tmpCfgs)
         {
@@ -179,10 +206,20 @@ FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs)
             if (!lpc.localSyncCfg)
                 lpc.localSyncCfg = guiCfg.mainCfg.syncCfg;
 
-            lpc.localFilter = mergeFilterConfig(guiCfg.mainCfg.globalFilter, lpc.localFilter);
+            if (!keepGlobalFilter)
+            {
+                if (haveIncludeFilterConflict(guiCfg.mainCfg.globalFilter, lpc.localFilter))
+                    warningMsg += L"\n" + fmtPath(lpc.folderPathPhraseLeft) + L" | " + fmtPath(lpc.folderPathPhraseRight);
+
+                lpc.localFilter = mergeFilterConfig(guiCfg.mainCfg.globalFilter, lpc.localFilter);
+            }
         }
         append(mergedCfgs, tmpCfgs);
     }
+
+    if (!warningMsg.empty())
+        warningMsg = _("The include filters of the configuration and of the following folder pairs cannot be combined. Only the include filter of the folder pair is used, so more items than before may be included:") +
+                     warningMsg;
 
     if (mergedCfgs.empty())
         mergedCfgs.emplace_back();
@@ -229,7 +266,10 @@ FfsGuiConfig fff::merge(const std::vector<FfsGuiConfig>& guiCfgs)
     //########################################################################################################################
 
     FilterConfig globalFilter;
-    const bool allFiltersEqual = std::all_of(mergedCfgs.begin(), mergedCfgs.end(), [&](const LocalPairConfig& lpc) { return lpc.localFilter == mergedCfgs[0].localFilter; });
+    if (keepGlobalFilter)
+        globalFilter = pairsByCfg[0].first->mainCfg.globalFilter;
+
+    const bool allFiltersEqual = !keepGlobalFilter && std::all_of(mergedCfgs.begin(), mergedCfgs.end(), [&](const LocalPairConfig& lpc) { return lpc.localFilter == mergedCfgs[0].localFilter; });
     if (allFiltersEqual)
         globalFilter = mergedCfgs[0].localFilter;
 

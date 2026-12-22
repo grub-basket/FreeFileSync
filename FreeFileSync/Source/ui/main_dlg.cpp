@@ -1172,7 +1172,7 @@ MainDialog::~MainDialog()
 
     try //GlobalSettings.xml
     {
-        writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); //throw FileError
+        saveGlobalConfigGui(getGlobalCfgBeforeExit(lastSessionSaved), globalCfg_.mainDlg.config.fileHistory /*still as loaded!*/, globalCfgFilePath_); //throw FileError
     }
     catch (const FileError& e) { errorMsg += e.toString() + L"\n\n"; }
 
@@ -1196,7 +1196,7 @@ void MainDialog::onBeforeSystemShutdown()
     try { writeConfig(getConfig(), lastRunConfigPath_); lastSessionSaved = true; }
     catch (const FileError& e) { logExtraError(e.toString()); }
 
-    try { writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); }
+    try { saveGlobalConfigGui(getGlobalCfgBeforeExit(lastSessionSaved), globalCfg_.mainDlg.config.fileHistory /*still as loaded!*/, globalCfgFilePath_); }
     catch (const FileError& e) { logExtraError(e.toString()); }
 }
 

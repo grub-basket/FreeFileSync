@@ -19,5 +19,5 @@ std::wstring              toTimeShiftPhrase  (const std::vector<unsigned int>& i
 void logNonDefaultSettings(const GlobalConfig& globalCfg, PhaseCallback& callback);
 
 //facilitate drag & drop config merge:
-FfsGuiConfig merge(const std::vector<FfsGuiConfig>& guiCfgs);
+FfsGuiConfig merge(const std::vector<FfsGuiConfig>& guiCfgs, std::wstring& warningMsg);
 }
