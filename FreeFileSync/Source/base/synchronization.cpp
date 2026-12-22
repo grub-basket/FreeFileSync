@@ -778,6 +778,11 @@ AFS::FileCopyResult copyFileTransactional(const AbstractPath& sourcePath, const 
     }, singleThread);
 }
 
+inline
+void copySymlinkTransactional(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, bool transactionalCopy, //throw FileError, X
+                              const std::function<void()>& onDeleteTargetItem /*throw X*/, std::mutex& singleThread)
+{ parallelScope([=] { AFS::copySymlinkTransactional(sourcePath, targetPath, copyFilePermissions, transactionalCopy, onDeleteTargetItem); /*throw FileError, X*/ }, singleThread); }
+
 inline //RecycleSession::moveToRecycleBin() is internally synchronized!
 void moveToRecycleBinIfExists(AFS::RecycleSession& recyclerSession, const AbstractPath& itemPath, const Zstring& logicalRelPath, std::mutex& singleThread) //throw FileError, RecycleBinUnavailable
 { parallelScope([=, &recyclerSession] { return recyclerSession.moveToRecycleBinIfExists(itemPath, logicalRelPath); /*throw FileError, RecycleBinUnavailable*/ }, singleThread); }
@@ -1958,6 +1963,7 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
                 delHandlerTrg.removeFileWithCallback({targetPathResolvedOld, followedTargetAttr}, file.getRelativePath<sideTrg>(),
                                                      true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
 
+                file.setTargetDeleted(true);
                 //file.removeItem<sideTrg>(); -> doesn't make sense for isFollowedSymlink(); "file, sideTrg" evaluated below!
             };
 
@@ -2128,17 +2134,19 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
 
             AsyncItemStatReporter statReporter(1, 0, acb_);
 
-            parallel::getItemType(symlink.getAbstractPath<sideSrc>(), singleThread_); //throw FileError
-            //don't delete target if source is not existing, e.g. source volume was disconnected
+            parallel::copySymlinkTransactional(symlink.getAbstractPath<sideSrc>(),
+                                               AFS::appendRelPath(symlink.parent().getAbstractPath<sideTrg>(), symlink.getItemName<sideSrc>()), //respect differences in case of source object
+                                               copyFilePermissions_,
+                                               failSafeFileCopy_, [&]
+            {
+                std::lock_guard dummy(singleThread_); //running *outside* singleThread_ lock!
 
-            delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
-                                                 true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
+                delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
+                                                     true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
 
-            //symlink.removeItem<sideTrg>(); -> "symlink, sideTrg" evaluated below!
-
-            parallel::copySymlink(symlink.getAbstractPath<sideSrc>(),
-                                  AFS::appendRelPath(symlink.parent().getAbstractPath<sideTrg>(), symlink.getItemName<sideSrc>()), //respect differences in case of source object
-                                  copyFilePermissions_, singleThread_); //throw FileError
+                symlink.setTargetDeleted(true);
+                //symlink.removeItem<sideTrg>(); -> retry after error needs to know that this is (still) an overwrite!
+            }, singleThread_); //throw FileError, ThreadStopRequest
 
             statReporter.reportDelta(1, 0); //we model "delete + copy" as ONE logical operation
 
@@ -2235,6 +2243,14 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
 
                     if (!folderAlreadyExists)
                         throw;
+
+                    //existing folder belongs to a *different* item, e.g. "Docs" and "docs" on case-insensitive target? => don't merge silently!
+                    for (const FolderPair& sibling : folder.parent().subfolders())
+                        if (&sibling != &folder &&
+                            (!sibling.isEmpty<sideTrg>() || sibling.getSyncOperation() == syncOp /*maybe just created by other thread*/) &&
+                            equalNoCase(sibling.getItemName<sideTrg>(), folder.getItemName<sideTrg>()))
+                            throw FileError(replaceCpy(_("Cannot create directory %x."), L"%x", fmtPath(AFS::getDisplayPath(targetPath))),
+                                            replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(folder.getItemName<sideTrg>())));
                 }
 
                 statReporter.reportDelta(1, 0);

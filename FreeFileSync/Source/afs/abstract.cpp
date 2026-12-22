@@ -254,6 +254,39 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
 }
 
 
+void AFS::copySymlinkTransactional(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, //throw FileError, X
+                                   bool transactionalCopy,
+                                   const std::function<void()>& onDeleteTargetItem /*throw X*/)
+{
+    if (transactionalCopy)
+    {
+        const std::optional<AbstractPath> parentPath = getParentPath(targetPath);
+        if (!parentPath)
+            throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(getDisplayPath(targetPath))), L"Path is device root.");
+
+        const Zstring& shortGuid = printNumber<Zstring>(Zstr("%08x"), static_cast<unsigned int>(getCrc32(generateGUID())));
+        const AbstractPath targetPathTmp = appendRelPath(*parentPath, Zstr("FFS-") + shortGuid + TEMP_FILE_ENDING); //don't derive from item name: avoid file name length limitations
+
+        copySymlink(sourcePath, targetPathTmp, copyFilePermissions); //throw FileError
+
+        ZEN_ON_SCOPE_FAIL( try { removeSymlinkPlain(targetPathTmp); }
+                               catch (const FileError& e) { logExtraError(e.toString()); });
+
+        //don't delete existing target before the new symlink was created, e.g. not supported by target device
+        onDeleteTargetItem(); //throw X
+
+        moveAndRenameItem(targetPathTmp, targetPath); //throw FileError, (ErrorMoveUnsupported)
+    }
+    else
+    {
+        getItemType(sourcePath); //throw FileError; don't delete target if source is not existing, e.g. source volume was disconnected
+        onDeleteTargetItem(); //throw X
+
+        copySymlink(sourcePath, targetPath, copyFilePermissions); //throw FileError
+    }
+}
+
+
 void AFS::createFolderIfMissingRecursion(const AbstractPath& folderPath) //throw FileError
 {
     auto getItemTypeImpl = [](const AbstractPath& itemPath) //throw SysError

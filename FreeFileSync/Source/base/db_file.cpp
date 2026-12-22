@@ -649,6 +649,11 @@ private:
                     });
                     toPreserve.insert(fileName);
                 }
+                else if (file.isTargetDeleted()) //failed overwrite: next sync must not mistake this for a deletion by the user!
+                {
+                    dbFiles.erase(ZstringNorm(file.getItemName<SelectSide::left >())); //left/right may differ in case!
+                    dbFiles.erase(ZstringNorm(file.getItemName<SelectSide::right>())); //
+                }
                 else //not in sync: preserve last synchronous state
                 {
                     toPreserve.insert(file.getItemName<SelectSide::left >()); //left/right may differ in case!
@@ -688,6 +693,11 @@ private:
                         .cmpVar = activeCmpVar_,
                     });
                     toPreserve.insert(linkName);
+                }
+                else if (symlink.isTargetDeleted()) //failed overwrite: see processFiles()
+                {
+                    dbSymlinks.erase(ZstringNorm(symlink.getItemName<SelectSide::left >())); //left/right may differ in case!
+                    dbSymlinks.erase(ZstringNorm(symlink.getItemName<SelectSide::right>())); //
                 }
                 else //not in sync: preserve last synchronous state
                 {

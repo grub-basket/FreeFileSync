@@ -297,6 +297,13 @@ struct AbstractFileSystem //THREAD-SAFETY: "const" member functions must model t
     //already existing: fail
     static void copySymlink(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions); //throw FileError
 
+    //replace existing item: similar to copyFileTransactional()
+    static void copySymlinkTransactional(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions, //throw FileError, X
+                                         //if target is existing user *must* implement deletion to avoid undefined behavior
+                                         //if transactionalCopy == true, the new symlink has already been created (under a temporary name) at this point
+                                         bool transactionalCopy,
+                                         const std::function<void()>& onDeleteTargetItem /*throw X*/);
+
     //----------------------------------------------------------------------------------------------------------------
 
     //- returns < 0 if not available
