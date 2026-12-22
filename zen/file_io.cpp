@@ -75,9 +75,11 @@ void FileBase::close() //throw FileError
     {
         if (hFile_ == invalidFileHandle)
             throw SysError(L"Contract error: close() called more than once.");
-        if (::close(hFile_) != 0)
+
+        //[!] the descriptor is gone even if close() fails (Linux, macOS; includes EINTR): https://man7.org/linux/man-pages/man2/close.2.html
+        //=> never close a second time: the same number may already belong to a file opened by another thread!
+        if (::close(std::exchange(hFile_, invalidFileHandle)) != 0)
             THROW_LAST_SYS_ERROR("close");
-        hFile_ = invalidFileHandle; //do NOT set on error! => ~FileOutputPlain() still wants to (try to) delete the file!
     }
     catch (const SysError& e) { throw FileError(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(getFilePath())), e.toString()); }
 }
@@ -237,7 +239,7 @@ FileOutputPlain::FileOutputPlain(FileHandle handle, const Zstring& filePath) :
 FileOutputPlain::~FileOutputPlain()
 {
 
-    if (getHandle() != invalidFileHandle) //not finalized => clean up garbage
+    if (!finalized_) //=> clean up garbage: not closed yet, or close() failed
         try
         {
             //"deleting while handle is open" == FILE_FLAG_DELETE_ON_CLOSE
@@ -248,6 +250,13 @@ FileOutputPlain::~FileOutputPlain()
         {
             logExtraError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(getFilePath())) + L"\n\n" + e.toString());
         }
+}
+
+
+void FileOutputPlain::close() //throw FileError
+{
+    FileBase::close(); //throw FileError
+    finalized_ = true;
 }
 
 

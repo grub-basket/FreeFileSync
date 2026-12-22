@@ -82,9 +82,11 @@ public:
     //may return short! CONTRACT: bytesToWrite > 0
     size_t tryWrite(const void* buffer, size_t bytesToWrite); //throw FileError
 
-    //close() when done, or else file is considered incomplete and will be deleted!
+    //close() when done, or else file is considered incomplete and will be deleted! (also if close() fails)
+    void close(); //throw FileError
 
 private:
+    bool finalized_ = false;
 };
 
 //--------------------------------------------------------------------

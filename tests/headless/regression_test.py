@@ -7,6 +7,7 @@ Usage (inside run_sandboxed.sh, see README.md):   python3 regression_test.py [te
 import csv
 import io
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -614,6 +615,270 @@ def cancelled_archive_keeps_previous_version():
     expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
     expect((s.R / "big.bin").exists(), "test setup: archiving should not have finished", r)
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
+
+
+def pairs(s, count):
+    """R1, R2, ... are archived by <count> folder pairs that share the versioning folder; L1, L2, ... stay empty"""
+    for n in range(1, count + 1):
+        (s.root / f"L{n}").mkdir()
+        (s.root / f"R{n}").mkdir(exist_ok=True)
+    s.L, s.R = s.root / "L1", s.root / "R1"
+    more = {f"{side}{n}": s.root / f"{side[0].upper()}{n}" for n in range(2, count + 1) for side in ("left", "right")}
+    return dict(more, variant="mirror", delete="versioning")
+
+
+def files(folder):
+    """{relative path: content} of all files, no matter where the folder is"""
+    return {str(p.relative_to(folder)): p.read_text(errors="replace") for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@test
+def versioning_of_three_pairs_time_stamp_styles():
+    """Every colliding file gets its own time stamp, and a version keeps a name that the age/count limits understand."""
+    stamp = r"\d{4}-\d\d-\d\d \d{6}"
+    for style, pattern in (("file", rf"sub/x\.txt {stamp}\.txt"), ("folder", rf"{stamp}/sub/x\.txt")):
+        s = Scenario(f"version-three-{style}")
+        for p in "123":
+            s.write(f"R{p}/sub/x.txt", f"content {p}")
+        r = s.run(versdir=s.root / "V", versstyle=style, **pairs(s, 3))
+        kept = files(s.root / "V")
+        expect(sorted(kept.values()) == ["content 1", "content 2", "content 3"], f"a version was erased, left: {kept}", r)
+        expect(all(re.fullmatch(pattern, name) for name in kept), f"unexpected names: {list(kept)}", r)
+
+
+@test
+def versioning_of_two_pairs_replace_style():
+    """'Replace' has only one name per file: keep the version made first, and don't lose the second file."""
+    s = Scenario("version-pairs-replace")
+    for p in "12":
+        s.write(f"R{p}/x.txt", f"content {p}")
+    r = s.run(versdir=s.root / "V", versstyle="replace", **pairs(s, 2))
+    expect(s.read("V/x.txt") == "content 1", f"wrong version: {s.tree('V')}", r)
+    expect(s.read("R2/x.txt") == "content 2", "the second file is lost", r)
+    expect("errors=1" in r.out, "the second file was not archived, but no error was reported", r)
+
+
+@test
+def versioning_of_names_that_differ_in_case():
+    """Case-sensitive source, case-insensitive versioning folder: a.txt and A.txt are the same version path."""
+    for style in ("file", "folder", "replace"):
+        s = Scenario(f"version-case-{style}")
+        v = other_volume(s)
+        (v / "probe").write_text("")
+        expect((v / "PROBE").exists(), "test setup: FFS_TEST_VOL2 must be case-insensitive")
+        os.rename(v / "probe", s.root / "R/probe")
+        s.write("R/a.txt", "lower"); s.write("R/A.txt", "upper")
+        expect(len(list(s.R.iterdir())) == 3, "test setup: FFS_TEST_BASE must be case-sensitive")
+        r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle=style)
+        kept = list(files(v).values()) + [c for p, c in files(s.R).items() if p != "probe"]
+        expect({"lower", "upper"} <= set(kept), f"{style}: a version was erased, left: {kept}", r)
+        if style != "replace":
+            expect("errors=0" in r.out, f"{style}: should work without error", r)
+
+
+@test
+def versioning_of_names_that_differ_in_case_case_sensitive():
+    """Case-sensitive versioning folder: no conflict, so no error either."""
+    s = Scenario("version-case-sensitive")
+    s.write("R/Sub/a.txt", "1"); s.write("R/sub/a.txt", "2"); s.write("R/b.txt", "3"); s.write("R/B.txt", "4")
+    for n in range(2):
+        r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+        expect("errors=0" in r.out, "different files were taken for the same one", r)
+        expect(files(s.root / "V") == {"Sub/a.txt": "1", "sub/a.txt": "2", "b.txt": "3", "B.txt": "4"}, "versions are missing", r)
+        if n == 0: #second time: replace all of them
+            s.write("R/Sub/a.txt", "1"); s.write("R/sub/a.txt", "2"); s.write("R/b.txt", "3"); s.write("R/B.txt", "4")
+
+
+@test
+def versioning_does_not_touch_version_with_same_time_stamp():
+    """A second sync within the same second (or on another machine) must not replace the versions of the first."""
+    for style in ("file", "folder"):
+        s = Scenario(f"version-same-second-{style}")
+        a = dict(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle=style, time=now())
+        s.write("R/x.txt", "first")
+        s.run(**a)
+        s.write("R/x.txt", "second")
+        r = s.run(**a)
+        expect(sorted(files(s.root / "V").values()) == ["first", "second"], f"left: {files(s.root / 'V')}", r)
+
+
+@test
+def versioning_of_same_file_twice_in_one_sync():
+    """Two pairs with the same target: the second one archives the file that the first one has just created."""
+    s = Scenario("version-same-source")
+    s.write("L/x.txt", "new", now() - 100); s.write("R/x.txt", "old", now() - 5000)
+    (s.root / "L2").mkdir()
+    r = s.run(left2=s.root / "L2", right2=s.R, variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="file")
+    kept = sorted(files(s.root / "V").values())
+    expect(kept == ["new", "old"], f"a version was erased, left: {kept}", r)
+
+
+@test
+def versioning_retry_after_error_uses_same_name():
+    """Retrying the same file must finish its version instead of adding another one or failing with 'already existing'."""
+    for style in ("file", "folder", "replace"):
+        s = Scenario(f"version-retry-{style}")
+        v = other_volume(s)
+        s.write("R/sub/a.txt", "content"); os.chmod(s.R / "sub", 0o555) #copy to other volume works, but deleting the source fails
+        try:
+            r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle=style, onerror="retry:2")
+        finally:
+            os.chmod(s.R / "sub", 0o755)
+        expect(s.read("R/sub/a.txt") == "content", "test setup: source should not be deletable", r)
+        expect(list(files(v).values()) == ["content"], f"{style}: expected exactly one version, found {files(v)}", r)
+
+
+def locked_source(s, versdir, **opts):
+    """archive the item in R/sub (style Replace), but make taking it out of its folder fail"""
+    (s.L / "sub").mkdir()
+    os.chmod(s.R / "sub", 0o555)
+    try:
+        return s.run(variant="mirror", delete="versioning", versdir=versdir, versstyle="replace", **opts)
+    finally:
+        os.chmod(s.R / "sub", 0o755)
+
+
+@test
+def failed_archive_keeps_previous_version():
+    """Same volume: if the new version can't be moved to the versioning folder, the previous one must stay."""
+    s = Scenario("version-fail")
+    s.write("V/sub/a.txt", "version 1"); s.write("R/sub/a.txt", "version 2")
+    r = locked_source(s, s.root / "V")
+    expect(s.read("R/sub/a.txt") == "version 2" and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    expect(files(s.root / "V") == {"sub/a.txt": "version 1"}, f"the previous version is gone: {files(s.root / 'V')}", r)
+
+
+@test
+def failed_archive_keeps_previous_version_symlink():
+    s = Scenario("version-fail-link")
+    for d, target in (("V", "version 1"), ("R", "version 2")):
+        (s.root / d / "sub").mkdir(parents=True); (s.root / d / "sub/link").symlink_to(target)
+    r = locked_source(s, s.root / "V", symlinks="link")
+    expect(os.readlink(s.R / "sub/link") == "version 2" and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    left = {p.name: os.readlink(p) for p in (s.root / "V/sub").iterdir()}
+    expect(left == {"link": "version 1"}, f"the previous version is gone: {left}", r)
+
+
+@test
+def failed_archive_keeps_previous_version_other_volume():
+    s = Scenario("version-fail-vol")
+    v = other_volume(s)
+    (v / "a.txt").write_text("version 1")
+    os.chmod(s.write("R/a.txt", "version 2"), 0)
+    r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle="replace")
+    expect((s.R / "a.txt").exists() and "errors=0" not in r.out, "test setup: archiving should have failed", r)
+    expect(files(v) == {"a.txt": "version 1"}, f"the previous version is gone: {files(v)}", r)
+
+
+@test
+def versioning_replaces_previous_version():
+    """Style Replace, files and symlinks, same and other volume: new version arrives, nothing else is left behind."""
+    s = Scenario("version-replace-all")
+    for v in (s.root / "V", other_volume(s)):
+        (v / "sub").mkdir(parents=True)
+        (v / "sub/a.txt").write_text("version 1"); (v / "sub/link").symlink_to("target 1")
+        s.write("R/sub/a.txt", "version 2"); (s.R / "sub/link").symlink_to("target 2")
+        r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle="replace", symlinks="link")
+        expect(s.tree("R") == {} and "errors=0" in r.out, "source not archived", r)
+        expect(sorted(p.name for p in (v / "sub").iterdir()) == ["a.txt", "link"], "unexpected items", r)
+        expect((v / "sub/a.txt").read_text() == "version 2" and os.readlink(v / "sub/link") == "target 2", "wrong version", r)
+
+
+@test
+def versioning_never_replaces_a_folder():
+    s = Scenario("version-folder")
+    s.write("V/a.txt/inner.txt", "keep"); s.write("R/a.txt", "file")
+    r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect(files(s.root / "V") == {"a.txt/inner.txt": "keep"} and s.read("R/a.txt") == "file" and "errors=1" in r.out, "should be an error", r)
+
+
+@test
+def cancelled_archive_same_volume():
+    s = Scenario("version-cancel-same")
+    s.write("V/a.txt", "version 1"); s.write("R/a.txt", "version 2")
+    r = s.run("cancel=LOG Moving file", variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
+    state = (files(s.root / "V"), s.read("R/a.txt"))
+    expect(state in (({"a.txt": "version 1"}, "version 2"), ({"a.txt": "version 2"}, None)), f"unexpected state: {state}", r)
+
+
+@test
+def version_count_limit():
+    """The limit counts the versions of one file; a folder that is named like a time stamp doesn't change that."""
+    s = Scenario("version-count")
+    for sub in ("", "2012-05-15 131513/"):
+        for day in (1, 2, 3):
+            s.write(f"V/{sub}a.txt 2026-01-0{day} 120000.txt", f"{sub}{day}")
+    s.write("V/2026-01-04 120000/b.txt", "b old"); s.write("V/2026-01-05 120000/b.txt", "b mid"); s.write("V/2026-01-06 120000/b.txt", "b new")
+    s.write("R/other.txt", "x")
+    r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="file", countmax=2)
+    left = set(files(s.root / "V").values())
+    expect(left == {"2", "3", "2012-05-15 131513/2", "2012-05-15 131513/3", "b mid", "b new", "x"}, f"wrong versions left: {left}", r)
+
+
+# ------------------------------------------------ native.cpp, file_io.cpp ------------------------------------------------
+def failing_system_call(s, code):
+    """environment for the driver: replace system calls (macOS only)"""
+    src = s.write("inject/inject.c", """
+        #include <errno.h>
+        #include <fcntl.h>
+        #include <limits.h>
+        #include <stdio.h>
+        #include <string.h>
+        #include <unistd.h>
+        #define REPLACE(fun, orig) __attribute__((used, section("__DATA,__interpose"))) static struct { const void* a; const void* b; } ip_##orig = {(const void*)fun, (const void*)orig};
+        """ + code)
+    lib = src.with_suffix(".dylib")
+    subprocess.run(["clang", "-dynamiclib", "-o", lib, src], check=True, env={**os.environ, "TMPDIR": str(src.parent)})
+    return {"DYLD_INSERT_LIBRARIES": str(lib)}
+
+
+@test
+def folder_permissions_that_cannot_be_copied_are_an_error():
+    s = Scenario("folder-perms")
+    s.write("L/private/a.txt", "x")
+    env = failing_system_call(s, """
+        static int myChown(const char* path, uid_t uid, gid_t gid)
+        {
+            const char* folder = strstr(path, "/R/private");
+            if (folder && !strcmp(folder, "/R/private")) { errno = EPERM; return -1; }
+            return chown(path, uid, gid);
+        }
+        REPLACE(myChown, chown)""")
+    r = s.run(env=env, perms=1, **MIRROR)
+    expect("errors=0" not in r.out, "folder was created with the wrong permissions, but no error was reported", r)
+    expect(not (s.R / "private").exists(), "folder with the wrong permissions left behind", r)
+    r = s.run(perms=1, **MIRROR)
+    expect(s.read("R/private/a.txt") == "x" and "errors=0" in r.out, "next sync should work", r)
+
+
+@test
+def failed_close_is_not_repeated():
+    """After close() has failed the descriptor is gone: closing it again may hit a file that another thread has just opened."""
+    s = Scenario("close-fails")
+    s.write("L/a.txt", "x")
+    env = failing_system_call(s, """
+        static int failedFd = -1;
+        static int myClose(int fd)
+        {
+            char path[PATH_MAX] = "";
+            if (fd == failedFd && fcntl(fd, F_GETFD) == -1)
+                fprintf(stderr, "TEST closed twice\\n");
+            else if (failedFd == -1 && fcntl(fd, F_GETPATH, path) == 0 && strstr(path, "/R/a") && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+            {
+                failedFd = fd;
+                close(fd);
+                errno = ENOSPC;
+                fprintf(stderr, "TEST close failed\\n");
+                return -1;
+            }
+            return close(fd);
+        }
+        REPLACE(myClose, close)""")
+    r = s.run(env=env, **MIRROR)
+    expect("TEST close failed" in r.out and "errors=0" not in r.out, "test setup: writing the file should have failed", r)
+    expect("TEST closed twice" not in r.out, "close() was called twice for the same descriptor", r)
+    expect(s.tree("R") == {}, f"incomplete file left behind: {s.tree('R')}", r)
 
 
 # ------------------------------------------------ zen/time.h, ui/main_dlg.cpp ------------------------------------------------

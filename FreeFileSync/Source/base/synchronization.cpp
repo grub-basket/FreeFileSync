@@ -817,7 +817,8 @@ public:
                     DeletionVariant deletionVariant,
                     const AbstractPath& versioningFolderPath,
                     VersioningStyle versioningStyle,
-                    time_t syncStartTime); //nothrow!
+                    time_t syncStartTime,
+                    VersionPathRegistry& versionPaths); //nothrow!
 
     //clean-up temporary directory (recycle bin optimization)
     void tryCleanup(PhaseCallback& cb /*throw X*/); //throw X
@@ -863,7 +864,7 @@ private:
     {
         assert(deletionVariant_ == DeletionVariant::versioning);
         if (!versioner_)
-            versioner_.emplace(versioningFolderPath_, versioningStyle_, syncStartTime_); //throw FileError
+            versioner_.emplace(versioningFolderPath_, versioningStyle_, syncStartTime_, versionPaths_); //throw FileError
         return *versioner_;
     }
 
@@ -881,6 +882,7 @@ private:
     const AbstractPath versioningFolderPath_;
     const VersioningStyle versioningStyle_;
     const time_t syncStartTime_;
+    VersionPathRegistry& versionPaths_; //shared by all folder pairs!
     std::optional<FileVersioner> versioner_;
 
     //buffer status texts:
@@ -907,14 +909,16 @@ DeletionHandler::DeletionHandler(const AbstractPath& baseFolderPath,
                                  DeletionVariant deletionVariant,
                                  const AbstractPath& versioningFolderPath,
                                  VersioningStyle versioningStyle,
-                                 time_t syncStartTime) :
+                                 time_t syncStartTime,
+                                 VersionPathRegistry& versionPaths) :
     recyclerMissingReportOnce_(recyclerMissingReportOnce),
     warnRecyclerMissing_(warnRecyclerMissing),
     deletionVariant_(deletionVariant),
     baseFolderPath_(baseFolderPath),
     versioningFolderPath_(versioningFolderPath),
     versioningStyle_(versioningStyle),
-    syncStartTime_(syncStartTime) {}
+    syncStartTime_(syncStartTime),
+    versionPaths_(versionPaths) {}
 
 
 void DeletionHandler::tryCleanup(PhaseCallback& cb /*throw X*/) //throw X
@@ -2918,6 +2922,7 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
     //-------------------end of basic checks------------------------------------------
 
     std::set<VersioningLimitFolder> versionLimitFolders;
+    VersionPathRegistry versionPaths; //folder pairs may share a versioning folder
 
     bool recyclerMissingReportOnce = false; //prompt user only *once* per sync, not per failed item!
 
@@ -3003,7 +3008,8 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
                                             folderPairCfg.handleDeletion,
                                             versioningFolderPath,
                                             folderPairCfg.versioningStyle,
-                                            std::chrono::system_clock::to_time_t(syncStartTime));
+                                            std::chrono::system_clock::to_time_t(syncStartTime),
+                                            versionPaths);
 
                 DeletionHandler delHandlerR(baseFolder.getAbstractPath<SelectSide::right>(),
                                             recyclerMissingReportOnce,
@@ -3011,7 +3017,8 @@ void fff::synchronize(const std::chrono::system_clock::time_point& syncStartTime
                                             folderPairCfg.handleDeletion,
                                             versioningFolderPath,
                                             folderPairCfg.versioningStyle,
-                                            std::chrono::system_clock::to_time_t(syncStartTime));
+                                            std::chrono::system_clock::to_time_t(syncStartTime),
+                                            versionPaths);
 
                 //always (try to) clean up, even if synchronization is aborted!
                 auto guardDelCleanup = makeGuard<ScopeGuardRunMode::onFail>([&]
