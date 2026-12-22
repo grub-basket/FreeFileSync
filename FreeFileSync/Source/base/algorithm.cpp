@@ -1335,7 +1335,8 @@ void copyToAlternateFolderFrom(const std::vector<const FileSystemObject*>& rowsT
 
                 copyItem(targetPath, [&](const std::function<void()>& deleteTargetItem) //throw FileError
                 {
-                    deleteTargetItem(); //throw FileError
+                    if (deleteTargetItem)
+                        deleteTargetItem(); //throw FileError
                     AFS::copySymlink(sourcePath, targetPath, false /*copyFilePermissions*/); //throw FileError
                 });
                 statReporter.reportDelta(1, 0);

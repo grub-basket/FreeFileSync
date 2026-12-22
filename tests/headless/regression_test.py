@@ -157,6 +157,17 @@ def copy_to_symlink_creates_missing_parent():
     expect((s.root / "T/sub/link").is_symlink(), "link was not copied", r)
 
 
+@test
+def copy_to_symlink_failure_is_reported():
+    """A symlink that can't be copied is an error message, not a crash."""
+    s = Scenario("copyto-link-gone")
+    (s.L / "link").symlink_to("a.txt"); (s.root / "T").mkdir()
+    r = s.run(f"hook=LOG Creating symbolic link::mv '{s.L}/link' '{s.root}/link-aside'",
+              f"act=copyto:L:link:0:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("HOOK" in r.out, "test setup: hook did not run", r)
+    expect("EXCEPTION" not in r.out and "errors=1" in r.out, "the failure was not reported as an error", r)
+
+
 # ------------------------------------------------ comparison.cpp ------------------------------------------------
 @test
 def read_error_protects_item_with_other_case():
