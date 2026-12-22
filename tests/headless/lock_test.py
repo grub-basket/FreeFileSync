@@ -167,6 +167,35 @@ def no_life_signs_for_the_lock_of_someone_else():
 
 
 @test
+def life_signs_continue_while_own_lock_is_unreadable():
+    """A read error is no proof that the lock was taken over: without life signs others would remove our valid lock."""
+    s = Scenario("lock-unreadable")
+    s.write("L/a.txt", "x")
+    lock = s.R / "sync.ffs_lock"
+    r = s.run(f"hook=LOG Creating file .*a.txt::cp '{lock}' '{s.root}/before.lock'; chmod 200 '{lock}'; sleep 11; chmod 666 '{lock}'; cp '{lock}' '{s.root}/after.lock'", variant="update")
+    before, after = (s.root / "before.lock").read_bytes(), (s.root / "after.lock").read_bytes()
+    expect(after == before + b" " * (len(after) - len(before)) and len(after) - len(before) in (2, 3), f"{len(after) - len(before)} life signs in 11 seconds", r)
+    expect(not lock.exists(), "own lock was not released", r)
+
+
+@test
+def partly_written_lock_of_someone_else_is_not_deleted():
+    s = Scenario("lock-partial")
+    s.write("L/a.txt", "x")
+    (s.root / "other.lock").write_bytes(lock_bytes(pid=1, sid=1, host="other-computer")[:20])
+    r = s.run(f"hook=LOG Creating file .*a.txt::cp '{s.root}/other.lock' '{s.R}/sync.ffs_lock'", variant="update")
+    expect((s.R / "sync.ffs_lock").exists() and not (s.L / "sync.ffs_lock").exists(), "wrong locks left", r)
+
+
+@test
+def missing_lock_file_is_no_problem_at_release():
+    s = Scenario("lock-missing")
+    s.write("L/a.txt", "x")
+    r = s.run(f"hook=LOG Creating file .*a.txt::mv '{s.R}/sync.ffs_lock' '{s.root}/aside.lock'", variant="update")
+    expect("RESULT" in r.out and r.rc == 1 and s.read("R/a.txt") == "x", "crash?", r)
+
+
+@test
 def stalled_instance_does_not_release_the_new_owners_lock():
     """Two real processes: A is suspended, B takes over after 12 seconds, A wakes up and finishes first."""
     s = Scenario("lock-stalled")

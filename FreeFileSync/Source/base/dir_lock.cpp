@@ -32,6 +32,9 @@ constexpr std::chrono::seconds POLL_LIFE_SIGN_INTERVAL(2); //poll for life sign
 constexpr std::chrono::seconds DETECT_ABANDONED_INTERVAL = EMIT_LIFE_SIGN_INTERVAL + std::chrono::seconds(7); //assume abandoned lock
 constexpr std::chrono::seconds DETECT_CRASHED_INTERVAL   = EMIT_LIFE_SIGN_INTERVAL + std::chrono::seconds(3); //same, if owning process seems not to be running anymore
 
+constexpr std::chrono::milliseconds RELEASE_LOCK_RETRY_INTERVAL(500);
+const int RELEASE_LOCK_READ_TRIES = 4;
+
 const char LOCK_FILE_DESCR[] = "FreeFileSync";
 const int LOCK_FILE_VERSION = 3; //2020-02-07
 const int ABANDONED_LOCK_LEVEL_MAX = 10;
@@ -64,11 +67,14 @@ Zstring fff::impl::getAbandonedLockFileName(const Zstring& lockFileName) //throw
 
 namespace
 {
+std::string retrieveLockId(const Zstring& lockFilePath); //throw FileError
+
+
 //worker thread
 class LifeSigns
 {
 public:
-    LifeSigns(const Zstring& lockFilePath) : lockFilePath_(lockFilePath)
+    LifeSigns(const Zstring& lockFilePath, const std::string& lockId) : lockFilePath_(lockFilePath), lockId_(lockId)
     {
     }
 
@@ -88,6 +94,14 @@ private:
     //try to append one byte...
     void emitLifeSign() const //noexcept
     {
+        try
+        {
+            //lock was considered abandoned (e.g. after system sleep, network drop) and replaced: don't keep someone else's lock alive!
+            if (retrieveLockId(lockFilePath_) != lockId_) //throw FileError
+                return; //error reporting: see releaseLock()
+        }
+        catch (FileError&) {} //temporary read error? => our lock must not look abandoned!
+
         try
         {
 #if 1
@@ -122,6 +136,7 @@ private:
     }
 
     const Zstring lockFilePath_; //thread-local!
+    const std::string lockId_;   //
 };
 
 
@@ -266,7 +281,6 @@ LockInformation retrieveLockInfo(const Zstring& lockFilePath) //throw FileError
 }
 
 
-inline
 std::string retrieveLockId(const Zstring& lockFilePath) //throw FileError
 {
     return retrieveLockInfo(lockFilePath).lockId; //throw FileError
@@ -418,10 +432,35 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
 }
 
 
-void releaseLock(const Zstring& lockFilePath) { removeFilePlain(lockFilePath); } //throw FileError
+void releaseLock(const Zstring& lockFilePath, const std::string& lockId) //throw FileError
+{
+    const std::string currentLockId = [&]
+    {
+        for (int tryNumber = 1;; ++tryNumber)
+            try
+            {
+                return retrieveLockId(lockFilePath); //throw FileError
+            }
+            catch (FileError&)
+            {
+                getLockFileSize(lockFilePath); //throw FileError, ErrorFileNotExisting
+
+                //may be someone else's lock that is only partly written => never delete unless we know it's ours!
+                if (tryNumber == RELEASE_LOCK_READ_TRIES)
+                    throw; //remnant lock file will be detected as abandoned
+                std::this_thread::sleep_for(RELEASE_LOCK_RETRY_INTERVAL);
+            }
+    }();
+
+    //our lock was considered abandoned (e.g. after system sleep, network drop) and replaced by a different FreeFileSync instance
+    if (currentLockId != lockId)
+        throw FileError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(lockFilePath)), L"Directory lock was taken over by a different process.");
+
+    removeFilePlain(lockFilePath); //throw FileError
+}
 
 
-bool tryLock(const Zstring& lockFilePath) //throw FileError
+std::optional<std::string /*lockId*/> tryLock(const Zstring& lockFilePath) //throw FileError; "no value" if lock is already existing
 {
     //important: we want the lock file to have exactly the permissions specified
     //=> yes, disabling umask() is messy (per-process!), but fchmod() may not be supported: https://freefilesync.org/forum/viewtopic.php?t=8096
@@ -437,14 +476,15 @@ bool tryLock(const Zstring& lockFilePath) //throw FileError
     if (hFile == -1)
     {
         if (errno == EEXIST)
-            return false;
+            return {};
 
         THROW_LAST_FILE_ERROR(replaceCpy(_("Cannot write file %x."), L"%x", fmtPath(lockFilePath)), "open");
     }
     FileOutputPlain fileOut(hFile, lockFilePath); //pass handle ownership
 
     //write housekeeping info: user, process info, lock GUID
-    const std::string byteStream = serialize(getLockInfoFromCurrentProcess()); //throw FileError
+    const LockInformation lockInfo = getLockInfoFromCurrentProcess(); //throw FileError
+    const std::string byteStream = serialize(lockInfo);
 
     unbufferedSave(byteStream, [&](const void* buffer, size_t bytesToWrite)
     {
@@ -453,7 +493,7 @@ bool tryLock(const Zstring& lockFilePath) //throw FileError
                    fileOut.getBlockSize());
 
     fileOut.close(); //throw FileError
-    return true;
+    return lockInfo.lockId;
 }
 }
 
@@ -466,12 +506,17 @@ public:
     {
         if (notifyStatus) notifyStatus(replaceCpy(_("Creating file %x"), L"%x", fmtPath(lockFilePath))); //throw X
 
-        while (!::tryLock(lockFilePath)) //throw FileError
+        for (;;)
         {
+            if (const std::optional<std::string> lockId = ::tryLock(lockFilePath)) //throw FileError
+            {
+                lockId_ = *lockId;
+                break;
+            }
             ::waitOnDirLock(lockFilePath, notifyStatus, cbInterval); //throw FileError
         }
 
-        lifeSignthread_ = InterruptibleThread(LifeSigns(lockFilePath));
+        lifeSignthread_ = InterruptibleThread(LifeSigns(lockFilePath, lockId_));
     }
 
     ~SharedDirLock()
@@ -481,16 +526,19 @@ public:
 
         try
         {
-            ::releaseLock(lockFilePath_); //throw FileError
+            ::releaseLock(lockFilePath_, lockId_); //throw FileError
         }
         catch (const FileError& e) { logExtraError(e.toString()); } //inform user about remnant lock files *somehow*!
     }
+
+    const std::string& getLockId() const { return lockId_; }
 
 private:
     SharedDirLock           (const DirLock&) = delete;
     SharedDirLock& operator=(const DirLock&) = delete;
 
     const Zstring lockFilePath_;
+    std::string lockId_; //lock file at lockFilePath_ may have been replaced meanwhile => only delete if still ours!
     InterruptibleThread lifeSignthread_;
 };
 
@@ -530,7 +578,7 @@ public:
 
         //lock not owned by us => create a new one
         auto newLock = std::make_shared<SharedDirLock>(lockFilePath, notifyStatus, cbInterval); //throw FileError
-        const std::string& newLockGuid = retrieveLockId(lockFilePath); //throw FileError
+        const std::string& newLockGuid = newLock->getLockId(); //don't read from file: may already be someone else's lock!
 
         guidByPath_[lockFilePath] = newLockGuid; //update registry
         locksByGuid_[newLockGuid] = newLock;     //
