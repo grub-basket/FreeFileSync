@@ -298,6 +298,25 @@ def cancelled_archive_keeps_previous_version():
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
 
 
+def files(folder):
+    """{relative path: content} of all files, no matter where the folder is"""
+    return {str(p.relative_to(folder)): p.read_text(errors="replace") for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@test
+def version_count_limit():
+    """The limit counts the versions of one file; a folder that is named like a time stamp doesn't change that."""
+    s = Scenario("version-count")
+    for sub in ("", "2012-05-15 131513/"):
+        for day in (1, 2, 3):
+            s.write(f"V/{sub}a.txt 2026-01-0{day} 120000.txt", f"{sub}{day}")
+    s.write("V/2026-01-04 120000/b.txt", "b old"); s.write("V/2026-01-05 120000/b.txt", "b mid"); s.write("V/2026-01-06 120000/b.txt", "b new")
+    s.write("R/other.txt", "x")
+    r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="file", countmax=2)
+    left = set(files(s.root / "V").values())
+    expect(left == {"2", "3", "2012-05-15 131513/2", "2012-05-15 131513/3", "b mid", "b new", "x"}, f"wrong versions left: {left}", r)
+
+
 # ------------------------------------------------ native.cpp, file_io.cpp ------------------------------------------------
 def failing_system_call(s, code):
     """environment for the driver: replace system calls (macOS only)"""

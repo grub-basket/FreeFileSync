@@ -346,12 +346,12 @@ using VersionInfoMap = std::unordered_map<Zstring, std::vector<VersionInfo>>; //
 void findFileVersions(VersionInfoMap& versions,
                       const FolderContainer& folderCont,
                       const AbstractPath& parentFolderPath,
-                      const Zstring& relPathOrigParent,
+                      const Zstring& relPathParent,     //relative to versioning folder
+                      const Zstring& relPathOrigParent, //same, but without time-stamped folder
                       const time_t* versionTimeParent)
 {
-    auto addVersion = [&](const Zstring& fileName, const Zstring& fileNameOrig, time_t versionTime, bool isSymlink)
+    auto addVersion = [&](const Zstring& fileName, const Zstring& relPathOrig, time_t versionTime, bool isSymlink)
     {
-        const Zstring& relPathOrig   = appendPath(relPathOrigParent, fileNameOrig);
         const AbstractPath& filePath = AFS::appendRelPath(parentFolderPath, fileName);
 
         versions[relPathOrig].push_back(VersionInfo{versionTime, filePath, isSymlink});
@@ -359,14 +359,13 @@ void findFileVersions(VersionInfoMap& versions,
 
     auto extractFileVersion = [&](const Zstring& fileName, bool isSymlink)
     {
-        if (versionTimeParent) //VersioningStyle::timestampFolder
-            addVersion(fileName, fileName, *versionTimeParent, isSymlink);
-        else
-        {
-            const std::pair<time_t, Zstring> vfn = fff::impl::parseVersionedFileName(fileName);
-            if (vfn.first != 0) //VersioningStyle::timestampFile
-                addVersion(fileName, vfn.second, vfn.first, isSymlink);
-        }
+        const std::pair<time_t, Zstring> vfn = fff::impl::parseVersionedFileName(fileName);
+
+        //[!] user folder might be *named* like a time stamp: "2012-05-15 131513\Sample.txt 2026-01-01 120000.txt" => version can't be older than its own time stamp!
+        if (versionTimeParent && vfn.first <= *versionTimeParent) //VersioningStyle::timestampFolder
+            addVersion(fileName, appendPath(relPathOrigParent, fileName), *versionTimeParent, isSymlink);
+        else if (vfn.first != 0) //VersioningStyle::timestampFile
+            addVersion(fileName, appendPath(relPathParent, vfn.second), vfn.first, isSymlink);
     };
 
     for (const auto& [fileName, attr] : folderCont.files)
@@ -385,6 +384,7 @@ void findFileVersions(VersionInfoMap& versions,
             {
                 findFileVersions(versions, attrAndSub.second,
                                  AFS::appendRelPath(parentFolderPath, folderName),
+                                 appendPath(relPathParent, folderName),
                                  Zstring(), //[!] skip time-stamped folder
                                  &versionTime);
                 continue;
@@ -393,6 +393,7 @@ void findFileVersions(VersionInfoMap& versions,
 
         findFileVersions(versions, attrAndSub.second,
                          AFS::appendRelPath(parentFolderPath, folderName),
+                         appendPath(relPathParent, folderName),
                          appendPath(relPathOrigParent, folderName),
                          versionTimeParent);
     }
@@ -495,6 +496,7 @@ void fff::applyVersioningLimit(const std::set<VersioningLimitFolder>& folderLimi
         findFileVersions(versionDetails[versioningFolderPath],
                          folderVal.folderCont,
                          versioningFolderPath,
+                         Zstring() /*relPathParent*/,
                          Zstring() /*relPathOrigParent*/,
                          nullptr /*versionTimeParent*/);
 
