@@ -261,6 +261,33 @@ def read_error_protects_item_with_same_case():
 
 
 @test
+def read_error_keeps_db_entry_with_special_names():
+    """The same as with '|' for all other characters that have a meaning in a filter phrase, e.g. at the begin or end only."""
+    names = ["line\nbreak", "colon:", "colons::", " blank-left", "blank-right ", "tab\t", "star*", "*", "ques?tion", "back\\slash", "|", ":", "plain"]
+    s = Scenario("readerr-special")
+    for n in names:
+        s.write(f"L/{n}/f.txt", "x"); s.write(f"L/sub/{n}/f.txt", "x")
+    s.write("L/other.txt", "1")
+    r = s.run()
+    dirs = [d for n in names for d in (n, f"sub/{n}")]
+    missing = [d for d in dirs if s.read(f"R/{d}/f.txt") != "x"]
+    expect(not missing, f"test setup: not copied: {missing}", r)
+    for d in dirs:
+        for side in (s.L, s.R):
+            os.chmod(side / d, 0)
+    s.write("L/other.txt", "22", now() + 100)
+    s.run()
+    for d in dirs:
+        for side in (s.L, s.R):
+            os.chmod(side / d, 0o755)
+    for d in dirs:
+        s.remove(f"L/{d}/f.txt")
+    r = s.run()
+    undone = [d for d in dirs if s.read(f"R/{d}/f.txt") is not None or s.read(f"L/{d}/f.txt") is not None]
+    expect(not undone, f"the deletion was undone instead of propagated: {undone}", r)
+
+
+@test
 def read_error_keeps_db_entry_with_pipe_in_name():
     """A folder that is unreadable on both sides in one run must keep its database entry, whatever characters its name has."""
     s = Scenario("readerr-pipe")

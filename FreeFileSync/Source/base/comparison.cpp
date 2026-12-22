@@ -1045,17 +1045,35 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
         excludeFilterFailedRead += Zstr("*\n");
     else
     {
-        for (const auto& [relPath, errorMsg] : failedReadsL)
+        auto addExclusion = [&](Zstring relPath)
+        {
+            //somewhat obscure, but it's possible on Linux file systems to have e.g. a backslash, pipe or line break as part of a file name
+            //=> avoid misinterpretation when parsing the filter phrase in PathFilter (see path_filter.cpp::parseFilterPhrase())
+            if constexpr (FILE_NAME_SEPARATOR != Zstr('/' )) replace(relPath, Zstr('/'),  Zstr('?'));
+            if constexpr (FILE_NAME_SEPARATOR != Zstr('\\')) replace(relPath, Zstr('\\'), Zstr('?'));
+            replace(relPath, FILTER_ITEM_SEPARATOR, Zstr('?'));
+            replace(relPath, Zstr('\n'), Zstr('?'));
+            replace(relPath, Zstr('*'),  Zstr('?')); //don't match more than needed
+
+            //characters having a special meaning at the begin/end of a filter item only: white space is trimmed, ':' is the file-only tag
+            const Zstring trimmedLeft = trimCpy(relPath, TrimSide::left);
+            relPath = Zstring(relPath.size() - trimmedLeft.size(), Zstr('?')) + trimmedLeft;
+
+            const Zstring trimmedRight = trimCpy(relPath, TrimSide::right);
+            relPath = trimmedRight + Zstring(relPath.size() - trimmedRight.size(), Zstr('?'));
+
+            if (endsWith(relPath, Zstr(':')))
+                relPath = beforeLast(relPath, Zstr(':'), IfNotFoundReturn::none) + Zstr('?');
+
             excludeFilterFailedRead += relPath + Zstr('\n'); //exclude item AND (potential) child items!
+        };
+
+        for (const auto& [relPath, errorMsg] : failedReadsL)
+            addExclusion(relPath);
 
         for (const auto& [relPath, errorMsg] : failedReadsR)
-            excludeFilterFailedRead += relPath + Zstr('\n');
+            addExclusion(relPath);
     }
-
-    //somewhat obscure, but it's possible on Linux file systems to have a backslash as part of a file name
-    //=> avoid misinterpretation when parsing the filter phrase in PathFilter (see path_filter.cpp::parseFilterPhrase())
-    if constexpr (FILE_NAME_SEPARATOR != Zstr('/' )) replace(excludeFilterFailedRead, Zstr('/'),  Zstr('?'));
-    if constexpr (FILE_NAME_SEPARATOR != Zstr('\\')) replace(excludeFilterFailedRead, Zstr('\\'), Zstr('?'));
 
 
     SharedRef<BaseFolderPair> output = makeSharedRef<BaseFolderPair>(fp.folderPathLeft,
