@@ -2243,6 +2243,14 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
 
                     if (!folderAlreadyExists)
                         throw;
+
+                    //existing folder belongs to a *different* item, e.g. "Docs" and "docs" on case-insensitive target? => don't merge silently!
+                    for (const FolderPair& sibling : folder.parent().subfolders())
+                        if (&sibling != &folder &&
+                            (!sibling.isEmpty<sideTrg>() || sibling.getSyncOperation() == syncOp /*maybe just created by other thread*/) &&
+                            equalNoCase(sibling.getItemName<sideTrg>(), folder.getItemName<sideTrg>()))
+                            throw FileError(replaceCpy(_("Cannot create directory %x."), L"%x", fmtPath(AFS::getDisplayPath(targetPath))),
+                                            replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(folder.getItemName<sideTrg>())));
                 }
 
                 statReporter.reportDelta(1, 0);

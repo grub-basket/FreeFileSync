@@ -1204,6 +1204,34 @@ def db3_filtered_file_in_case_variant_folder_survives():
 
 
 @test
+def db3_case_variant_folders_with_parallel_threads():
+    """The first folder may have been created by another thread that did not get to update the item yet."""
+    for i in range(5):
+        s = Scenario("db3-parallel")
+        case_insensitive_target(s)
+        for n in range(20):
+            s.write(f"L/{n}/Docs/a.txt", "a", now() - 5000)
+            s.write(f"L/{n}/docs/b.txt", "b", now() - 5000)
+        before = s.tree("L")
+        r = s.run(delete="permanent", parallel=8)
+        expect("errors=20" in r.out, "each second folder should be reported", r)
+        s.run(delete="permanent", parallel=8)
+        r = s.run(delete="permanent", parallel=8)
+        expect(s.tree("L") == before, "source tree was changed", r)
+
+
+@test
+def db3_case_variant_folders_right_to_left():
+    s = case_scenario("db3-left")
+    s.L, s.R = s.R, s.L
+    r = s.run(delete="permanent")
+    expect("errors=1" in r.out, "should be reported", r)
+    r = s.run(delete="permanent")
+    source = s.tree("L")  # tree() goes by folder name
+    expect({"Docs/a.txt", "docs/b.txt"} <= set(source), f"source tree was restructured: {sorted(source)}", r)
+
+
+@test
 def db3_changed_file_in_case_variant_folder_survives():
     s = case_scenario("db3-change")
     s.run(delete="permanent")
