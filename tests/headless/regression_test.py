@@ -101,6 +101,54 @@ def manual_delete_updates_direction_twoway():
 
 
 @test
+def manual_delete_updates_direction_right_side():
+    """Two way, other side: deleting the right copy of an in-sync file by hand must delete the left copy."""
+    s = Scenario("mandel-right")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/a.txt", "x", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run()
+    r = s.run("act=delete:R:a.txt")
+    expect(s.read("L/a.txt") is None and s.read("L/keep.txt") == "k", "deletion was not propagated", r)
+
+
+@test
+def manual_delete_updates_direction_symlink():
+    s = Scenario("mandel-link")
+    for side in (s.L, s.R):
+        (side / "link").symlink_to("target"); os.utime(side / "link", (now() - 1000,) * 2, follow_symlinks=False)
+    r = s.run("act=delete:R:link", symlinks="link", **MIRROR)
+    expect((s.R / "link").is_symlink(), "the link is still missing after a 'successful' mirror sync", r)
+
+
+@test
+def manual_delete_of_folder_updates_children():
+    """Two way: deleting an in-sync folder by hand must be propagated with all its contents."""
+    s = Scenario("mandel-folder")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/d/a.txt", "x", t); s.write(f"{side}/d/sub/b.txt", "y", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run()
+    r = s.run("act=delete:L:d")
+    expect(s.tree("R") == {"keep.txt": "k"}, "deletion was not propagated", r)
+    expect(s.tree("L") == {"keep.txt": "k"}, "deletion was undone", r)
+
+
+@test
+def manual_delete_of_folder_keeps_new_file_on_other_side():
+    """Two way: a file that exists only on the right was never in sync, so deleting its left parent folder must not delete it."""
+    s = Scenario("mandel-folder-new")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/d/a.txt", "x", t)
+    s.run()
+    s.write("R/d/new.txt", "only copy")
+    r = s.run("act=delete:L:d")
+    expect(s.read("R/d/new.txt") == "only copy", "the only copy of a new file was deleted", r)
+    expect(s.read("R/d/a.txt") is None, "deletion was not propagated", r)
+
+
+@test
 def copy_to_symlink_creates_missing_parent():
     s = Scenario("copyto-link")
     s.write("L/sub/a.txt", "x"); (s.L / "sub/link").symlink_to("a.txt")

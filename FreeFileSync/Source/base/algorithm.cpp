@@ -1499,6 +1499,17 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
 
             if (!fsObj->isEmpty<side>()) //element may be implicitly deleted, e.g. if parent folder was deleted first
             {
+                //remember which items were in sync: not possible anymore after removeItem()
+                std::vector<FileSystemObject*> itemsEqual;
+                {
+                    auto onFsItem = [&itemsEqual](FileSystemObject& fsObj2)
+                    {
+                        if (fsObj2.getCategory() == FILE_EQUAL)
+                            itemsEqual.push_back(&fsObj2);
+                    };
+                    visitFSObjectRecursively(*fsObj, onFsItem, onFsItem, onFsItem);
+                }
+
                 visitFSObject(*fsObj, [&](FolderPair& folder)
                 {
                     if (folder.isFollowedSymlink<side>())
@@ -1525,10 +1536,9 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
                     symlink.removeItem<side>();
                 });
                 //------- no-throw from here on -------
-                const CompareFileResult catOld = fsObj->getCategory();
 
                 //update sync direction: don't call redetermineSyncDirection() because user may have manually changed directions
-                if (catOld == CompareFileResult::FILE_EQUAL)
+                if (!itemsEqual.empty())
                 {
                     const SyncDirection newDir = [&]
                     {
@@ -1543,9 +1553,11 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
                         }
                     }();
 
-                    setSyncDirectionRec(newDir, *fsObj); //set new direction (recursively)
+                    for (FileSystemObject* fsObj2 : itemsEqual)
+                        if (!fsObj2->isPairEmpty()) //e.g. deleted earlier on the other side
+                            fsObj2->setSyncDir(newDir);
                 }
-                //else: keep old syncDir_
+                //all other items: keep old syncDir_, e.g. don't delete a new file on the other side just because its parent folder was deleted here
             }
         }, callback); //throw X
 }
