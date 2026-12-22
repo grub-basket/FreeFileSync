@@ -9,6 +9,7 @@
 #include <zen/process_priority.h>
 #include "algorithm.h"
 #include "db_file.h"
+#include "dir_lock.h"
 #include "status_handler_impl.h"
 #include "versioning.h"
 #include "binary.h"
@@ -736,13 +737,26 @@ void checkBaseFolderAvailable(const AbstractPath& baseFolderPath, std::mutex& si
 {
     parallelScope([baseFolderPath]
     {
-        bool folderEmpty = true;
-        AFS::traverseFolder(baseFolderPath, //throw FileError
-        [&](const AFS::FileInfo&    fi) { folderEmpty = false; },
-        [&](const AFS::FolderInfo&  fi) { folderEmpty = false; },
-        [&](const AFS::SymlinkInfo& si) { folderEmpty = false; });
+        struct UserItemFound {}; //perf: don't process remaining items
 
-        if (folderEmpty) //most likely the mount point of a volume that is not mounted anymore
+        auto onItem = [](const Zstring& itemName)
+        {
+            if (!endsWith(itemName, SYNC_DB_FILE_ENDING) && //FFS's own files might have been created on the unmounted folder
+                !endsWith(itemName, LOCK_FILE_ENDING) &&
+                !endsWith(itemName, AFS::TEMP_FILE_ENDING))
+                throw UserItemFound();
+        };
+        try
+        {
+            AFS::traverseFolder(baseFolderPath, //throw FileError, UserItemFound
+            [&](const AFS::FileInfo&    fi) { onItem(fi.itemName); },
+            [&](const AFS::FolderInfo&  fi) { onItem(fi.itemName); },
+            [&](const AFS::SymlinkInfo& si) { onItem(si.itemName); });
+        }
+        catch (UserItemFound) { return; }
+
+        if (!getNativeItemPath(baseFolderPath).empty()) //most likely the mount point of a volume that is not mounted anymore
+            //else: FTP, SFTP, Google Drive: there are no mount points => being able to read the folder is good enough
             throw FileError(replaceCpy(_("Source folder %x not found."), L"%x", fmtPath(AFS::getDisplayPath(baseFolderPath))));
     }, singleThread);
 }

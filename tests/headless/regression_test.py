@@ -491,6 +491,34 @@ def unmounted_source_with_empty_mount_point_is_an_error():
 
 
 @test
+def unmounted_source_with_own_files_only_is_an_error():
+    """FreeFileSync itself may have left a database or lock file in the mount point folder: still no proof that the volume is there."""
+    for own in (".sync.ffs_db", "sync.ffs_lock", "a.txt.12ab.ffs_tmp"):
+        s = Scenario("source-unmounted-own-files")
+        for i in range(10):
+            s.write(f"L/f{i:02}.txt", "x" * 1000)
+        r = s.run(f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/unplugged'; mkdir '{s.L}'; touch '{s.L}/{own}'", locks=0, **MIRROR)
+        expect("errors=0" not in r.out, f"{own}: only {len(s.tree('R'))} of 10 files were copied, but no error was reported", r)
+
+
+@test
+def empty_remote_source_is_no_error():
+    """FTP, SFTP, Google Drive: there are no mount points, so a source folder may become empty."""
+    s = Scenario("source-remote-empty")
+    s.write("L/only.txt", "x")
+    r = s.run(f"hook=LOG Synchronizing::mv '{s.L}/only.txt' '{s.root}/aside.txt'", left=f"remote:{s.L}", locks=0, variant="update", delete="permanent")
+    expect("not existing" in r.out and "errors=0" in r.out and s.tree("R") == {}, "one deleted file should be ignored", r)
+
+
+@test
+def vanished_remote_source_is_an_error():
+    s = Scenario("source-remote-gone")
+    s.write("L/only.txt", "x")
+    r = s.run(f"hook=LOG Synchronizing::mv '{s.L}' '{s.root}/gone'", left=f"remote:{s.L}", locks=0, variant="update", delete="permanent")
+    expect("errors=0" not in r.out, "source folder is not accessible, but no error was reported", r)
+
+
+@test
 def deleted_source_file_is_still_no_error():
     """One file deleted after the comparison is not a problem and must stay an information."""
     s = Scenario("source-file-deleted")
