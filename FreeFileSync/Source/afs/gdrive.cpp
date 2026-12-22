@@ -858,6 +858,7 @@ struct StarredFolderDetails
     std::string folderId;
     Zstring folderName;
     std::string sharedDriveId; //empty if on "My Drive"
+    std::chrono::steady_clock::time_point lastExistenceCheck{}; //see GdriveDrivesBuffer::prepareAccess()
 };
 std::vector<StarredFolderDetails> getStarredFolders(const GdriveAccess& access) //throw SysError
 {
@@ -2392,6 +2393,8 @@ public:
 
     GdriveFileState& all() { return fileState_; }
 
+    const std::string& getLocationRootId() const { return locationRootId_; }
+
 private:
     GdriveFileState& fileState_;
     const std::string locationRootId_;
@@ -2471,10 +2474,32 @@ public:
         if (fileState.all().syncIsDue())
             fileState.all().syncWithGoogle(); //throw SysError
 
+        checkStarredFolderExists(fileState); //throw SysError
+
         return {fileState, fileState.all().registerFileStateDelta()};
     }
 
 private:
+    //starred folder deleted/trashed (maybe via parent folder) since last starredFolders_ update? => must fail: don't pretend it's existing, but empty!
+    void checkStarredFolderExists(GdriveFileStateAtLocation& fileState) //throw SysError
+    {
+        for (StarredFolderDetails& sfd : starredFolders_)
+            if (sfd.folderId == fileState.getLocationRootId())
+                if (sfd.lastExistenceCheck <= fileState.all().lastSyncTime_) //check again after each sync (also if triggered via different location)
+                {
+                    try
+                    {
+                        getItemDetails(sfd.folderId, accessBuf_.getAccessToken()); //throw SysError
+                    }
+                    catch (SysError&)
+                    {
+                        lastSyncTime_ = {}; //update starredFolders_ during next access
+                        throw;
+                    }
+                    sfd.lastExistenceCheck = std::chrono::steady_clock::now();
+                }
+    }
+
     bool syncIsDue() const { return std::chrono::steady_clock::now() >= lastSyncTime_ + GDRIVE_SYNC_INTERVAL; }
 
     void syncWithGoogle() //throw SysError
