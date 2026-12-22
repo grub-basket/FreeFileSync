@@ -260,7 +260,7 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
             {
                 const std::wstring errorMsg = formatSystemError("", replaceCpy(_("Exit code %x"), L"%x", numberTo<std::wstring>(exitCode)), utfTo<std::wstring>(output));
 
-                if (exitCode == static_cast<int>(fff::FfsExitCode::cancelled)) //command is most likely FreeFileSync
+                if (exitCode == static_cast<int>(fff::FfsExitCode::cancelled)) //command is most likely FreeFileSync: stopped by the user, or at the first error
                     throw ErrorCommandCancelled(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLineExp)), errorMsg);
 
                 throw SysError(errorMsg);
