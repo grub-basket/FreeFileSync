@@ -30,6 +30,7 @@ namespace
 constexpr std::chrono::seconds EMIT_LIFE_SIGN_INTERVAL(5); //show life sign
 constexpr std::chrono::seconds POLL_LIFE_SIGN_INTERVAL(2); //poll for life sign
 constexpr std::chrono::seconds DETECT_ABANDONED_INTERVAL = EMIT_LIFE_SIGN_INTERVAL + std::chrono::seconds(7); //assume abandoned lock
+constexpr std::chrono::seconds DETECT_CRASHED_INTERVAL   = EMIT_LIFE_SIGN_INTERVAL + std::chrono::seconds(3); //same, if owning process seems not to be running anymore
 
 const char LOCK_FILE_DESCR[] = "FreeFileSync";
 const int LOCK_FILE_VERSION = 3; //2020-02-07
@@ -317,8 +318,9 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
 
     if (notifyStatus) notifyStatus(std::wstring(infoMsg)); //throw X
 
-    //convenience optimization only: if we know the owning process crashed, we needn't wait DETECT_ABANDONED_INTERVAL sec
-    bool lockOwnderDead = false;
+    //convenience optimization only: if the owning process seems to have crashed, we needn't wait DETECT_ABANDONED_INTERVAL sec
+    //[!] still check for life signs: a different computer/container may have the same computer name + user (+ process/session id)
+    std::chrono::seconds detectAbandonedInterval = DETECT_ABANDONED_INTERVAL;
     std::string originalLockId; //empty if it cannot be retrieved
     try
     {
@@ -331,7 +333,7 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
         {
             case ProcessStatus::itsUs: //since we've already passed LockAdmin, the lock file seems abandoned ("stolen"?) although it's from this process
             case ProcessStatus::notRunning:
-                lockOwnderDead = true;
+                detectAbandonedInterval = DETECT_CRASHED_INTERVAL;
                 break;
             case ProcessStatus::running:
             case ProcessStatus::noIdea:
@@ -361,8 +363,7 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
             lastLifeSign = lastCheckTime;
         }
 
-        if (lockOwnderDead || //no need to wait any longer...
-            lastCheckTime >= lastLifeSign + DETECT_ABANDONED_INTERVAL)
+        if (lastCheckTime >= lastLifeSign + detectAbandonedInterval)
         {
             const Zstring lockFileName = [&]
             {
@@ -396,7 +397,7 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
 
         //wait some time...
         const auto delayUntil = std::min(std::chrono::steady_clock::now() + POLL_LIFE_SIGN_INTERVAL,
-                                         lastLifeSign + DETECT_ABANDONED_INTERVAL);
+                                         lastLifeSign + detectAbandonedInterval);
 
         for (auto now = std::chrono::steady_clock::now(); now < delayUntil; now = std::chrono::steady_clock::now())
         {
@@ -405,7 +406,7 @@ void waitOnDirLock(const Zstring& lockFilePath, const DirLockCallback& notifySta
                 //one signal missed: it's likely this is an abandoned lock => show countdown
                 if (lastCheckTime >= lastLifeSign + EMIT_LIFE_SIGN_INTERVAL + std::chrono::seconds(1))
                 {
-                    const int remainingSeconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(DETECT_ABANDONED_INTERVAL - (now - lastLifeSign)).count());
+                    const int remainingSeconds = static_cast<int>(std::chrono::duration_cast<std::chrono::seconds>(detectAbandonedInterval - (now - lastLifeSign)).count());
                     notifyStatus(infoMsg + SPACED_DASH + _("Lock file apparently abandoned...") + L' ' + _P("1 sec", "%x sec", remainingSeconds)); //throw X
                 }
                 else //emit a message in any case (might clear other one)

@@ -127,7 +127,7 @@ def living_lock_of_container_with_same_ids_is_respected():
 
 @test
 def lock_of_crashed_local_process_is_resolved_quickly():
-    """Changelog 3.10: "Instantly resolve abandoned directory locks associated with local computer" """
+    """Faster than the 12 seconds for other computers, but not at once: see living_lock_of_computer_with_same_name_is_respected."""
     s = Scenario("lock-crashed")
     s.write("L/a.txt", "x")
     (s.R / "sync.ffs_lock").write_bytes(lock_bytes(pid=dead_pid(), sid=1))
