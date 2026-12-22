@@ -38,9 +38,12 @@ public:
     struct Reservation
     {
         bool isNew = false; //otherwise: retry after error
-        std::vector<AbstractPath> earlierPaths; //already reserved for other items: equal except for upper/lower case
+        std::vector<AbstractPath> otherPaths; //reserved for other items: equal except for upper/lower case
     };
     Reservation reserve(const AbstractPath& versionPath, const AbstractPath& sourcePath);
+
+    //path won't be used: [!] don't block retry of the item that reserved it first
+    void release(const AbstractPath& versionPath, const AbstractPath& sourcePath);
 
     //version is complete: not available anymore, not even for a later item with same source path
     void finalize(const AbstractPath& versionPath, const AbstractPath& sourcePath);

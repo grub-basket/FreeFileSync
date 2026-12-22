@@ -809,6 +809,33 @@ def versioning_retry_after_error_uses_same_name():
         expect(list(files(v).values()) == ["content"], f"{style}: expected exactly one version, found {files(v)}", r)
 
 
+@test
+def versioning_retry_does_not_replace_version_of_other_file():
+    """a.txt fails, A.txt is archived, a.txt is tried again: both have the same name in a case-insensitive versioning folder."""
+    s = Scenario("version-retry-other")
+    v = other_volume(s)
+    exe = compile_test(s, "versioning_retry_test", engine=True)
+    lower, upper = s.write("R1/a.txt", "lower"), s.write("R2/A.txt", "upper")
+    rc, out = run_exe(s, exe, v, "replace", f"chmod:0:{v}", f"{lower}:a.txt", f"chmod:755:{v}", f"{upper}:A.txt", f"{lower}:a.txt")
+    expect(re.findall("^(?:ok|error)$", out, re.M) == ["error", "ok", "error"], "the retry should fail\n" + out)
+    expect(list(files(v).values()) == ["upper"] and s.read("R1/a.txt") == "lower", f"a version was erased, left: {files(v)}\n" + out)
+
+
+@test
+def versioning_retry_is_not_blocked_by_failed_file():
+    """a.txt leaves a partial version behind, then a second file with the same version path is rejected: this must not stop the retry of a.txt."""
+    for style, other, results in (("replace", "a.txt", ["error", "error", "ok"]), ("replace", "A.txt", ["error", "error", "ok"]), ("file", "a.txt", ["error", "ok", "ok"])):
+        s = Scenario("version-retry-blocked")
+        v = other_volume(s)
+        exe = compile_test(s, "versioning_retry_test", engine=True)
+        first, second = s.write("R1/a.txt", "first"), s.write(f"R2/{other}", "second")
+        rc, out = run_exe(s, exe, v, style, f"chmod:555:{s.root}/R1", f"{first}:a.txt", f"{second}:{other}", f"chmod:755:{s.root}/R1", f"{first}:a.txt")
+        expect(re.findall("^(?:ok|error)$", out, re.M) == results, f"{style}, {other}: unexpected results\n" + out)
+        kept = files(v)
+        expect(sorted(kept.values()) == (["first"] if style == "replace" else ["first", "second"]), f"{style}, {other}: found {kept}\n" + out)
+        expect(not first.exists() and second.exists() == (style == "replace"), f"{style}, {other}: wrong sources left\n" + out)
+
+
 def locked_source(s, versdir, **opts):
     """archive the item in R/sub (style Replace), but make taking it out of its folder fail"""
     (s.L / "sub").mkdir()
