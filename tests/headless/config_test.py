@@ -124,6 +124,16 @@ def migrate_custom_time_with_content_pair():
 
 
 @test
+def migrate_custom_without_different_gives_no_warning():
+    """<Different> may be missing if the global comparison is by time: a warning would stop an unattended batch job"""
+    s = Scenario("mig-custom-missing")
+    sync = sync19_xml("Custom", ("right", "left", "right", "left", "none", "none")).replace("<Different>none</Different>", "")
+    c = config(s, "old.ffs_gui", 19, "TimeAndSize", sync, two_pairs(s, compare_xml("Content")))
+    r = run(s, "sync", 0, c)
+    expect(r.rc == 0 and "CFG-WARNING" not in r.out, "unexpected warning", r)
+
+
+@test
 def migrate_update_time_with_content_pair():
     s = Scenario("mig-update-time")
     c = config(s, "old.ffs_gui", 19, "TimeAndSize", sync19_xml("Update"), two_pairs(s, compare_xml("Content")))

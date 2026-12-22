@@ -1169,36 +1169,43 @@ void readConfig(const XmlIn& in, MainConfiguration& mainCfg, int formatVer)
 
     readConfig(in["Synchronize"], mainCfg.syncCfg, mainCfg.deviceParallelOps, formatVer);
 
-    if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
-        if (mainCfg.cmpCfg.compareVar == CompareVariant::content ||
-            mainCfg.cmpCfg.compareVar == CompareVariant::size)
-            if (std::string varName;
-                in["Synchronize"]["Variant"](varName))
-            {
-                if (varName == "Update")
-                    std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).rightNewer = SyncDirection::right;
-                else if (varName == "Custom")
-                {
-                    SyncDirection different = SyncDirection::none;
-                    in["Synchronize"]["CustomDirections"]["Different"](different);
-
-                    std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).leftNewer =
-                        std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).rightNewer = different;
-                }
-            }
-
-    if (formatVer < 23) //TODO: remove if parameter migration after some time! 2023-08-24
+    auto migrateGlobalDirections = [&](SyncDirectionConfig& dirCfg, CompareVariant compareVar)
     {
-        bool detectMovedFiles = false;
-        in["Synchronize"]["DetectMovedFiles"](detectMovedFiles);
-        if (detectMovedFiles)
-            if (getSyncVariant(mainCfg.syncCfg.directionCfg) == SyncVariant::mirror)
-            {
-                if (const DirectionByDiff* diffDirs = std::get_if<DirectionByDiff>(&mainCfg.syncCfg.directionCfg.dirs))
-                    mainCfg.syncCfg.directionCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
-                else assert(false);
-            }
-    }
+        if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
+            if (compareVar == CompareVariant::content ||
+                compareVar == CompareVariant::size)
+                if (std::string varName;
+                    in["Synchronize"]["Variant"](varName))
+                {
+                    if (varName == "Update")
+                        std::get<DirectionByDiff>(dirCfg.dirs).rightNewer = SyncDirection::right;
+                    else if (varName == "Custom")
+                        if (compareVar == mainCfg.cmpCfg.compareVar ||
+                            in["Synchronize"]["CustomDirections"]["Different"]) //may be missing if not needed for the global comparison variant
+                        {
+                            SyncDirection different = SyncDirection::none;
+                            in["Synchronize"]["CustomDirections"]["Different"](different);
+
+                            std::get<DirectionByDiff>(dirCfg.dirs).leftNewer =
+                                std::get<DirectionByDiff>(dirCfg.dirs).rightNewer = different;
+                        }
+                }
+
+        if (formatVer < 23) //TODO: remove if parameter migration after some time! 2023-08-24
+        {
+            bool detectMovedFiles = false;
+            in["Synchronize"]["DetectMovedFiles"](detectMovedFiles);
+            if (detectMovedFiles)
+                if (getSyncVariant(dirCfg) == SyncVariant::mirror)
+                {
+                    if (const DirectionByDiff* diffDirs = std::get_if<DirectionByDiff>(&dirCfg.dirs))
+                        dirCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
+                    else assert(false);
+                }
+        }
+    };
+    const SyncDirectionConfig globalDirCfgOld = mainCfg.syncCfg.directionCfg;
+    migrateGlobalDirections(mainCfg.syncCfg.directionCfg, mainCfg.cmpCfg.compareVar);
 
     readConfig(in["Filter"], mainCfg.globalFilter);
 
@@ -1246,6 +1253,18 @@ void readConfig(const XmlIn& in, MainConfiguration& mainCfg, int formatVer)
                             lpc.localSyncCfg->directionCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
                         else assert(false);
                     }
+            }
+
+        if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
+            if (lpc.localCmpCfg && !lpc.localSyncCfg)
+            {
+                //the global directions were migrated for the global comparison variant => does the result also fit the local one?
+                SyncConfig syncCfg = mainCfg.syncCfg;
+                syncCfg.directionCfg = globalDirCfgOld;
+                migrateGlobalDirections(syncCfg.directionCfg, lpc.localCmpCfg->compareVar);
+
+                if (syncCfg != mainCfg.syncCfg)
+                    lpc.localSyncCfg = syncCfg;
             }
 
         if (firstItem)
