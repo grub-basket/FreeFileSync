@@ -7,10 +7,13 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 - `run_sandboxed.sh <test folder>[:<another one>] <command>` runs a command that can write only below the given `_claude-test-*` folders, without network.
 - `ffstest.py` is the scenario helper, `smoke_test.py` the basic check.
 - `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
+- `build_config.sh <output dir> [source root]` builds `config_driver` (`config.cpp` + `base_tools.cpp` + the engine) into the output folder of a previous `build.sh` run.
+  `config_test.py [test name ...]` uses it to test configuration files: migration of old formats, merging, `GlobalSettings.xml`.
 
 Settings (environment variables):
 
 - `FFS_DRIVER`: the engine build to test.
+- `FFS_CONFIG_DRIVER`: the `config_driver` for `config_test.py`.
 - `FFS_TEST_BASE`: where scenario folders are created. Use a case-sensitive volume, otherwise two names that differ only in case can't be tested.
 - `FFS_TEST_VOL2`: a folder on a different volume, for moves between volumes.
 
