@@ -8,6 +8,7 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 - `ffstest.py` is the scenario helper, `smoke_test.py` the basic check.
 - `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
 - `lock_test.py [test name ...]` tests the directory locks (`dir_lock.cpp`) with hand-made lock files and suspended processes; takes about three minutes.
+- `monitor_test.cpp` tests when RealTimeSync starts its command (`RealTimeSync/monitor.cpp`), with a fake folder watcher; see its header for the build command and the test names.
 
 Settings (environment variables):
 

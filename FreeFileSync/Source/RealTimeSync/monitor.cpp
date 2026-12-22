@@ -20,6 +20,10 @@ namespace
 {
 constexpr std::chrono::seconds FOLDER_EXISTENCE_CHECK_INTERVAL(1);
 
+//command keeps failing: doubled after each try
+constexpr std::chrono::seconds RETRY_PAUSE_MIN(15);
+constexpr std::chrono::seconds RETRY_PAUSE_MAX(3600);
+
 
 //wait until all directories become available (again) + logs in network share
 std::set<Zstring, LessNativePath> waitForMissingDirs(const std::vector<Zstring>& folderPathPhrases, //throw FileError
@@ -223,9 +227,9 @@ struct ExecCommandNowException {};
 
 
 void rts::monitorDirectories(const std::vector<Zstring>& folderPathPhrases, std::chrono::seconds delay,
-                             const std::function<void(const Zstring& itemPath, const std::wstring& actionName)>& executeExternalCommand /*throw FileError*/,
+                             const std::function<void(const Zstring& itemPath, const std::wstring& actionName)>& executeExternalCommand /*throw FileError, ErrorCommandCancelled*/,
                              const std::function<void(const Zstring* missingFolderPath)>& requestUiUpdate,
-                             const std::function<void(const std::wstring& msg         )>& reportError,
+                             const std::function<bool(const std::wstring& msg         )>& reportError,
                              std::chrono::milliseconds cbInterval)
 {
     assert(!folderPathPhrases.empty());
@@ -240,9 +244,11 @@ void rts::monitorDirectories(const std::vector<Zstring>& folderPathPhrases, std:
             //schedule initial execution (*after* all directories have arrived)
             auto nextExecTime = std::chrono::steady_clock::now() + delay;
 
+            DirWatcher::Change lastChangeDetected; //keep after command failed: needed again for retry
+            std::chrono::seconds retryPause{0};    //in addition to the time needed by reportError()
+
             for (;;) //command executions
             {
-                DirWatcher::Change lastChangeDetected;
                 try
                 {
                     for (;;) //detected changes
@@ -260,21 +266,39 @@ void rts::monitorDirectories(const std::vector<Zstring>& folderPathPhrases, std:
                             folderPaths = waitForMissingDirs(folderPathPhrases, [&](const Zstring& folderPath) { requestUiUpdate(&folderPath); }, cbInterval); //throw FileError
 
                         nextExecTime = std::chrono::steady_clock::now() + delay;
+                        retryPause = std::chrono::seconds(0);
                     }
                 }
                 catch (ExecCommandNowException&) {}
 
+                nextExecTime = std::chrono::steady_clock::time_point::max(); //wait for next change...
+
                 try
                 {
-                    executeExternalCommand(lastChangeDetected.itemPath, getChangeTypeName(lastChangeDetected.type)); //throw FileError
-                }
-                catch (const FileError& e) { reportError(e.toString()); }
+                    executeExternalCommand(lastChangeDetected.itemPath, getChangeTypeName(lastChangeDetected.type)); //throw FileError, ErrorCommandCancelled
 
-                nextExecTime = std::chrono::steady_clock::time_point::max();
+                    retryPause = std::chrono::seconds(0);
+                }
+                catch (const ErrorCommandCancelled& e) //don't restart what the user has just stopped!
+                {
+                    if (reportError(e.toString())) //throw X
+                        nextExecTime = std::chrono::steady_clock::now();
+                }
+                catch (const FileError& e) //...or retry, even without a new change: otherwise last change is never synced!
+                {
+                    if (reportError(e.toString())) //throw X
+                        nextExecTime = std::chrono::steady_clock::now();
+                    else
+                    {
+                        nextExecTime = std::chrono::steady_clock::now() + std::max(delay, retryPause);
+                        //might be a permanent error, or just FreeFileSync warnings (exit code 1) => retry less and less often
+                        retryPause = std::clamp(retryPause * 2, RETRY_PAUSE_MIN, RETRY_PAUSE_MAX);
+                    }
+                }
             }
         }
         catch (const FileError& e)
         {
-            reportError(e.toString());
+            reportError(e.toString()); //throw X
         }
 }

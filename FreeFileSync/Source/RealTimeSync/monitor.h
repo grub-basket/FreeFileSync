@@ -8,14 +8,17 @@
 #include <chrono>
 #include <functional>
 #include <zen/zstring.h>
+#include <zen/file_error.h>
 
 namespace rts
 {
+DEFINE_NEW_FILE_ERROR(ErrorCommandCancelled) //user stopped the command => no automatic retry
+
 void monitorDirectories(const std::vector<Zstring>& folderPathPhrases,
                         //non-formatted paths that yet require call to getFormattedDirectoryName(); empty directories must be checked by caller!
                         std::chrono::seconds delay,
-                        const std::function<void(const Zstring& changedItemPath, const std::wstring& actionName)>& executeExternalCommand,
+                        const std::function<void(const Zstring& changedItemPath, const std::wstring& actionName)>& executeExternalCommand, //throw FileError, ErrorCommandCancelled
                         const std::function<void(const Zstring* missingFolderPath)>& requestUiUpdate, //either waiting for change notifications or at least one folder is missing
-                        const std::function<void(const std::wstring& msg         )>& reportError, //automatically retries after return!
+                        const std::function<bool(const std::wstring& msg         )>& reportError, //automatically retries after return! return true: user wants to run the failed command again right now
                         std::chrono::milliseconds cbInterval);
 }
