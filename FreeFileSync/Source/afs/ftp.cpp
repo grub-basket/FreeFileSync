@@ -675,6 +675,10 @@ public:
         if (itemPath.value.empty()) //endless recursion caveat!! utfToServerEncoding() transitively depends on getServerPathInternal()
             return utfTo<std::string>(serverPath);
 
+        //CURLOPT_QUOTE sends commands unchecked: a line break would end the command early => e.g. DELE/RNTO applied to a different file!
+        if (std::any_of(serverPath.begin(), serverPath.end(), [](const Zchar c) { return c == Zstr('\r') || c == Zstr('\n') || c == Zstr('\0'); }))
+            throw SysError(L"FTP does not support line breaks in file names.");
+
         return utfToServerEncoding(serverPath); //throw SysError
     }
 
