@@ -840,11 +840,84 @@ std::pair<DbStreams::const_iterator,
 
     return {itCommonL, itCommonR};
 }
+
+
+AbstractPath getDatabaseTempPath(const AbstractPath& dbPath)
+{
+    const Zstring shortGuid = printNumber<Zstring>(Zstr("%04x"), static_cast<unsigned int>(getCrc16(generateGUID())));
+    return AFS::appendRelPath(*AFS::getParentPath(dbPath), AFS::getItemName(dbPath) + Zstr('.') + shortGuid + AFS::TEMP_FILE_ENDING);
+}
+
+
+//failed overwrite: see LastSynchronousStateUpdater::processFiles()
+bool containsDeletedTarget(const ContainerObject& conObj)
+{
+    for (const FilePair& file : conObj.files())
+        if (file.isTargetDeleted())
+            return true;
+
+    for (const SymlinkPair& symlink : conObj.symlinks())
+        if (symlink.isTargetDeleted())
+            return true;
+
+    for (const FolderPair& folder : conObj.subfolders())
+        if (containsDeletedTarget(folder))
+            return true;
+    return false;
+}
+
+
+bool eraseSessions(DbStreams& streams, const std::set<UniqueId>& sessionIds) //return false if nothing was found
+{
+    return std::erase_if(streams, [&](const DbStreams::value_type& v) { return sessionIds.contains(v.first); }) > 0;
+}
+
+
+//update database file on one side only: return true if successful
+bool saveSingleDatabase(const DbStreams& streams, const AbstractPath& dbPath, bool transactionalCopy, PhaseCallback& callback /*throw X*/) //throw X
+{
+    bool saveSuccess = false;
+
+    std::vector<std::pair<AbstractPath, ParallelWorkItem>> parallelWorkload;
+    parallelWorkload.emplace_back(dbPath, [&streams, &saveSuccess, transactionalCopy](ParallelContext& ctx) //throw ThreadStopRequest
+    {
+        const std::wstring errMsg = tryReportingError([&] //throw ThreadStopRequest
+        {
+            StreamStatusNotifier notifySave(replaceCpy(_("Saving file %x..."), L"%x", fmtPath(AFS::getDisplayPath(ctx.itemPath))), ctx.acb);
+
+            if (streams.empty()) //no other sessions to keep => also works when disk is full
+                AFS::removeFileIfExists(ctx.itemPath); //throw FileError
+            else if (transactionalCopy && !AFS::hasNativeTransactionalCopy(ctx.itemPath))
+            {
+                const AbstractPath tmpPath = getDatabaseTempPath(ctx.itemPath);
+
+                saveStreams(streams, tmpPath, notifySave); //throw FileError, ThreadStopRequest
+
+                ZEN_ON_SCOPE_FAIL(try { AFS::removeFilePlain(tmpPath); }
+                                      catch (const FileError& e) { logExtraError(e.toString()); });
+
+                AFS::removeFileIfExists(ctx.itemPath);         //throw FileError
+                AFS::moveAndRenameItem(tmpPath, ctx.itemPath); //throw FileError, (ErrorMoveUnsupported)
+            }
+            else
+            {
+                AFS::removeFileIfExists(ctx.itemPath);          //throw FileError
+                saveStreams(streams, ctx.itemPath, notifySave); //throw FileError, ThreadStopRequest
+            }
+        }, ctx.acb);
+
+        saveSuccess = errMsg.empty();
+    });
+
+    massParallelExecute(parallelWorkload,
+                        Zstr("Save sync.ffs_db"), callback /*throw X*/); //throw X
+    return saveSuccess;
+}
 }
 
 //#######################################################################################################################################
 
-std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::loadLastSynchronousState(const std::vector<const BaseFolderPair*>& baseFolders,
+std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::loadLastSynchronousState(const std::vector<BaseFolderPair*>& baseFolders,
         PhaseCallback& callback /*throw X*/) //throw X
 {
     std::set<AbstractPath> dbFilePaths;
@@ -877,7 +950,10 @@ std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::lo
 
                         protDbStreamsByPath.access([&](auto& dbStreamsByPath2) { dbStreamsByPath2.emplace(ctx.itemPath, std::move(dbStreams)); });
                     }
-                    catch (FileErrorDatabaseNotExisting&) {} //redundant info => no reportInfo()
+                    catch (FileErrorDatabaseNotExisting&) //redundant info => no reportInfo()
+                    {
+                        protDbStreamsByPath.access([&](auto& dbStreamsByPath2) { dbStreamsByPath2.emplace(ctx.itemPath, DbStreams()); });
+                    }
                 }, ctx.acb);
             });
 
@@ -888,7 +964,7 @@ std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::lo
 
     std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> output;
 
-    for (const BaseFolderPair* baseFolder : baseFolders)
+    for (BaseFolderPair* baseFolder : baseFolders)
         if (baseFolder->getFolderStatus<SelectSide::left >() == BaseFolderStatus::existing &&
             baseFolder->getFolderStatus<SelectSide::right>() == BaseFolderStatus::existing)
         {
@@ -909,6 +985,9 @@ std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::lo
                     const auto [itStreamL, itStreamR] = findCommonSession(streamsL, streamsR,
                                                                           AFS::getDisplayPath(dbPathL),
                                                                           AFS::getDisplayPath(dbPathR)); //throw FileError
+
+                    baseFolder->setDbSessionIds(itStreamL != streamsL.end() ? std::set<UniqueId>{itStreamL->first} : std::set<UniqueId>());
+
                     if (itStreamL != streamsL.end())
                     {
                         assert(itStreamL->second.isLeadStream != itStreamR->second.isLeadStream);
@@ -927,11 +1006,19 @@ std::unordered_map<const BaseFolderPair*, SharedRef<const InSyncFolder>> fff::lo
 }
 
 
-void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transactionalCopy,
+void fff::saveLastSynchronousState(BaseFolderPair& baseFolder, bool transactionalCopy,
                                    PhaseCallback& callback /*throw X*/) //throw X
 {
     const AbstractPath dbPathL = getDatabaseFilePath<SelectSide::left >(baseFolder);
     const AbstractPath dbPathR = getDatabaseFilePath<SelectSide::right>(baseFolder);
+
+    /* failed overwrite: the old session still contains the item => next sync would mistake the missing target for a deletion by the user!
+        => if the files can't be updated on *both* sides, remove the old session from at least one of them: without common session nothing counts as deleted   */
+    const bool targetDeleted = containsDeletedTarget(baseFolder);
+
+    std::set<UniqueId> commonSessionIds; //includes former ones: IDs are never reused
+    if (baseFolder.getDbSessionIds())
+        commonSessionIds = *baseFolder.getDbSessionIds();
 
     //------------ (try to) load DB files in parallel -------------------------
     DbStreams streamsL; //list of session ID + DirInfo-stream
@@ -963,6 +1050,22 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
         massParallelExecute(parallelWorkload,
                             Zstr("Load sync.ffs_db"), callback /*throw X*/); //throw X
 
+        if (targetDeleted && loadSuccessL != loadSuccessR)
+        {
+            DbStreams& streams = loadSuccessL ? streamsL : streamsR;
+
+            bool sessionErased = eraseSessions(streams, commonSessionIds);
+            if (!sessionErased && streams.size() == 1 &&
+                (!baseFolder.getDbSessionIds() || !commonSessionIds.empty())) //ID not known, or replaced by another FFS instance after comparison
+            {
+                streams.clear();
+                sessionErased = true;
+            }
+
+            if (sessionErased && saveSingleDatabase(streams, loadSuccessL ? dbPathL : dbPathR, transactionalCopy, callback /*throw X*/)) //throw X
+                baseFolder.setDbSessionIds({});
+        }
+
         if (!loadSuccessL || !loadSuccessR)
             return; /* don't continue when one of the two files failed to load (e.g. network drop):
                        no common session would be found, (although it may exist!) =>
@@ -981,6 +1084,10 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
         std::tie(itStreamOldL, itStreamOldR) = findCommonSession(streamsL, streamsR,
                                                                  AFS::getDisplayPath(dbPathL),
                                                                  AFS::getDisplayPath(dbPathR)); //throw FileError
+        if (itStreamOldL != streamsL.end())
+            commonSessionIds.insert(itStreamOldL->first);
+        baseFolder.setDbSessionIds(commonSessionIds);
+
         if (itStreamOldL != streamsL.end())
             lastSyncState = std::move(StreamParser::execute(itStreamOldL->second.isLeadStream /*leadStreamLeft*/,
                                                             itStreamOldL->second.rawStream,
@@ -1016,13 +1123,24 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
         return; //some users monitor the *.ffs_db file with RTS => don't touch the file if it isnt't strictly needed
 
     //erase old session data
-    if (itStreamOldL != streamsL.end())
+    bool oldSessionL = itStreamOldL != streamsL.end();
+    bool oldSessionR = itStreamOldR != streamsR.end();
+    if (oldSessionL)
         streamsL.erase(itStreamOldL);
-    if (itStreamOldR != streamsR.end())
+    if (oldSessionR)
         streamsR.erase(itStreamOldR);
+
+    if (targetDeleted) //old session not found above? e.g. volume not mounted anymore => other database file "does not exist"
+    {
+        oldSessionL = eraseSessions(streamsL, commonSessionIds) || oldSessionL;
+        oldSessionR = eraseSessions(streamsR, commonSessionIds) || oldSessionR;
+    }
 
     //create new session data
     const std::string sessionID = generateGUID();
+
+    commonSessionIds.insert(sessionID);
+    baseFolder.setDbSessionIds(commonSessionIds); //*before* saving: user might cancel
 
     streamsL[sessionID] = std::move(sessionDataL);
     streamsR[sessionID] = std::move(sessionDataR);
@@ -1032,6 +1150,8 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
     //2. if successful, rename both files (almost) transactionally!
     bool saveSuccessL = false;
     bool saveSuccessR = false;
+    bool oldFileRemovedL = false;
+    bool oldFileRemovedR = false;
     std::optional<AbstractPath> dbPathTmpL;
     std::optional<AbstractPath> dbPathTmpR;
 
@@ -1043,14 +1163,15 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
 
     std::vector<std::pair<AbstractPath, ParallelWorkItem>> parallelWorkloadSave, parallelWorkloadMove;
 
-    for (auto& [dbPath, streams, saveSuccess, dbPathTmp] :
+    for (auto& [dbPath, streams, saveSuccess, oldFileRemoved, dbPathTmp] :
     {
-        std::tie(dbPathL, streamsL, saveSuccessL, dbPathTmpL),
-        std::tie(dbPathR, streamsR, saveSuccessR, dbPathTmpR)
+        std::tie(dbPathL, streamsL, saveSuccessL, oldFileRemovedL, dbPathTmpL),
+        std::tie(dbPathR, streamsR, saveSuccessR, oldFileRemovedR, dbPathTmpR)
     })
     {
         parallelWorkloadSave.emplace_back(dbPath, [&streams,
                                                    &saveSuccess,
+                                                   &oldFileRemoved,
                                                    &dbPathTmp,
                                                    transactionalCopy](ParallelContext& ctx) //throw ThreadStopRequest
         {
@@ -1060,8 +1181,7 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
 
                 if (transactionalCopy && !AFS::hasNativeTransactionalCopy(ctx.itemPath)) //=> write (both?) DB files as a transaction
                 {
-                    const Zstring shortGuid = printNumber<Zstring>(Zstr("%04x"), static_cast<unsigned int>(getCrc16(generateGUID())));
-                    const AbstractPath tmpPath = AFS::appendRelPath(*AFS::getParentPath(ctx.itemPath), AFS::getItemName(ctx.itemPath) + Zstr('.') + shortGuid + AFS::TEMP_FILE_ENDING);
+                    const AbstractPath tmpPath = getDatabaseTempPath(ctx.itemPath);
 
                     saveStreams(streams, tmpPath, notifySave); //throw FileError, ThreadStopRequest
                     dbPathTmp = tmpPath; //pass file ownership
@@ -1069,6 +1189,7 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
                 else //some MTP devices don't even allow renaming files: https://freefilesync.org/forum/viewtopic.php?t=6531
                 {
                     AFS::removeFileIfExists(ctx.itemPath);          //throw FileError
+                    oldFileRemoved = true;
                     saveStreams(streams, ctx.itemPath, notifySave); //throw FileError, ThreadStopRequest
                 }
             }, ctx.acb);
@@ -1077,12 +1198,13 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
         });
         //----------------------------------------------------------------------------
         if (transactionalCopy && !AFS::hasNativeTransactionalCopy(dbPath))
-            parallelWorkloadMove.emplace_back(dbPath, [&dbPathTmp](ParallelContext& ctx) //throw ThreadStopRequest
+            parallelWorkloadMove.emplace_back(dbPath, [&oldFileRemoved, &dbPathTmp](ParallelContext& ctx) //throw ThreadStopRequest
             {
                 tryReportingError([&] //throw ThreadStopRequest
                 {
                     //rename temp file (almost) transactionally: without write access, file creation would have failed
                     AFS::removeFileIfExists(ctx.itemPath);            //throw FileError
+                    oldFileRemoved = true;
                     AFS::moveAndRenameItem(*dbPathTmp, ctx.itemPath); //throw FileError, (ErrorMoveUnsupported)
 
                     dbPathTmp = std::nullopt; //basically a "ScopeGuard::dismiss()"
@@ -1096,4 +1218,22 @@ void fff::saveLastSynchronousState(const BaseFolderPair& baseFolder, bool transa
     if (saveSuccessL && saveSuccessR)
         massParallelExecute(parallelWorkloadMove,
                             Zstr("Move sync.ffs_db"), callback /*throw X*/); //throw X
+    //----------------------------------------------------------------
+    if (targetDeleted && !(oldSessionL && oldFileRemovedL) && !(oldSessionR && oldFileRemovedR)) //old files still in place: see above
+    {
+        streamsL.erase(sessionID); //useless without counterpart
+        streamsR.erase(sessionID); //
+
+        bool sessionRemoved = false;
+        for (const bool writable : {true, false}) //start with the side that is most likely working: one is enough
+            if (!sessionRemoved)
+            {
+                if (oldSessionL && saveSuccessL == writable)
+                    sessionRemoved = saveSingleDatabase(streamsL, dbPathL, transactionalCopy, callback /*throw X*/); //throw X
+                if (oldSessionR && saveSuccessR == writable)
+                    sessionRemoved = saveSingleDatabase(streamsR, dbPathR, transactionalCopy, callback /*throw X*/) || sessionRemoved; //throw X
+            }
+        if (sessionRemoved)
+            baseFolder.setDbSessionIds({});
+    }
 }

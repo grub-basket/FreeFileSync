@@ -1973,11 +1973,19 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
                 FileAttributes followedTargetAttr = file.getAttributes<sideTrg>();
                 followedTargetAttr.isFollowedSymlink = false;
 
-                //followed symlink? => targetPathResolvedOld is a regular file, *not* a link!
-                delHandlerTrg.removeFileWithCallback({targetPathResolvedOld, followedTargetAttr}, file.getRelativePath<sideTrg>(),
-                                                     true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
-
-                file.setTargetDeleted(true);
+                file.setTargetDeleted(true); //set early: deletion may work, but report an error, e.g. server reply is lost
+                try
+                {
+                    //followed symlink? => targetPathResolvedOld is a regular file, *not* a link!
+                    delHandlerTrg.removeFileWithCallback({targetPathResolvedOld, followedTargetAttr}, file.getRelativePath<sideTrg>(),
+                                                         true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
+                }
+                catch (...)
+                {
+                    try { file.setTargetDeleted(!parallel::itemExists(targetPathResolvedOld, singleThread_)); /*throw FileError*/ }
+                    catch (FileError&) {} //can't tell => assume the worst
+                    throw;
+                }
                 //file.removeItem<sideTrg>(); -> doesn't make sense for isFollowedSymlink(); "file, sideTrg" evaluated below!
             };
 
@@ -2155,10 +2163,18 @@ void FolderPairSyncer::synchronizeLinkInt(SymlinkPair& symlink, SyncOperation sy
             {
                 std::lock_guard dummy(singleThread_); //running *outside* singleThread_ lock!
 
-                delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
-                                                     true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
-
-                symlink.setTargetDeleted(true);
+                symlink.setTargetDeleted(true); //set early: deletion may work, but report an error, e.g. server reply is lost
+                try
+                {
+                    delHandlerTrg.removeLinkWithCallback(symlink.getAbstractPath<sideTrg>(), symlink.getRelativePath<sideTrg>(),
+                                                         true /*beforeOverwrite*/, statReporter, singleThread_); //throw FileError, ThreadStopRequest
+                }
+                catch (...)
+                {
+                    try { symlink.setTargetDeleted(!parallel::itemExists(symlink.getAbstractPath<sideTrg>(), singleThread_)); /*throw FileError*/ }
+                    catch (FileError&) {} //can't tell => assume the worst
+                    throw;
+                }
                 //symlink.removeItem<sideTrg>(); -> retry after error needs to know that this is (still) an overwrite!
             }, singleThread_); //throw FileError, ThreadStopRequest
 

@@ -1330,6 +1330,138 @@ def db2_control_retry_after_deletion_ends_in_sync():
     expect(not (s.L / "x.bin").exists(), "a real deletion is not propagated any more", r)
 
 
+# ------------------------------------------------ database-2b: ...and the database can't be updated on both sides either ------------------------------------------------
+DB = ".sync.ffs_db"
+
+
+def add_second_pair(s):
+    """the source folder is also in sync with another folder => its database has two sessions"""
+    (s.root / "R2").mkdir()
+    r = s.run(right=s.root / "R2")
+    expect((s.root / "R2/x.bin").exists() and "errors=0" in r.out, "test setup: sync of second pair failed", r)
+
+
+def second_pair_still_knows_last_state(s):
+    s.remove("R2/other.txt")
+    r = s.run(right=s.root / "R2", delete="permanent")
+    expect(not (s.L / "other.txt").exists(), "the session of the other folder pair is lost: deletion was not propagated", r)
+
+
+def broken_target_database(name, hook, repair, right="", second_pair=False, before=None, **opts):
+    """the target's database fails from the moment the overwrite has failed until the sync is over"""
+    s = Scenario(name)
+    reverted_change(s)
+    if second_pair:
+        add_second_pair(s)
+    db = s.R / DB
+    if before:
+        before(db)
+    r = s.run("act=dir:r:x.bin", f"hook=^ERROR::{hook.format(R=s.R, db=db, root=s.root)}", env=source_fails_after_deletion(s),
+              right=f"{right}{s.R}", **{"delete": "permanent", **opts})
+    repair(s, db)
+    expect(not [p for p in (*s.L.iterdir(), *s.R.iterdir()) if "ffs_tmp" in p.name], "temporary file left behind", r)
+    source_survives_next_sync(s, r)
+    if second_pair:
+        second_pair_still_knows_last_state(s)
+    return r
+
+
+def unlock(s, db):
+    subprocess.run(["chflags", "nouchg", db], check=True)
+
+
+@test
+def db2_target_database_fails_to_load():
+    for opts in (dict(failsafe=0), dict(right="cloud:"), dict(failsafe=0, second_pair=True), dict(right="cloud:", second_pair=True), dict(failsafe=0, onerror="cancel")):
+        r = broken_target_database("db2-load", "chmod 000 '{db}'", lambda s, db: os.chmod(db, 0o644), **opts)
+        expect(r.rc == (2 if "onerror" in opts else 1), "test setup: unexpected result", r)
+
+
+@test
+def db2_target_database_never_loaded():
+    """The database can't be read during comparison either: the session is not known, but the source's database has only one."""
+    broken_target_database("db2-never", "true", lambda s, db: os.chmod(db, 0o644), before=lambda db: os.chmod(db, 0), failsafe=0)
+
+
+@test
+def db2_target_database_fails_to_save():
+    for opts in (dict(), dict(second_pair=True), dict(onerror="cancel")):
+        broken_target_database("db2-save", "chflags uchg '{db}'", unlock, right="cloud:", **opts)
+
+
+@test
+def db2_target_database_temporary_file_fails():
+    """Both databases are written as temporary files first. See db2_failed_rename_after_deletion for the way the overwrite fails."""
+    s = Scenario("db2-save-temp")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod +a 'everyone deny delete,file_inherit' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}' '{s.R}'/*; chmod +a 'everyone deny add_file' '{s.R}'", delete="permanent")
+    subprocess.run(["chmod", "-N", s.R], check=True)
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_target_database_missing_for_a_moment():
+    """The target is not mounted any more, but its empty mount point is there: no database file, no error. Then the volume comes back."""
+    def remount(s, db):
+        s.remove(f"R/{DB}")
+        os.rename(s.root / "aside.db", db)
+    broken_target_database("db2-missing", "mv '{db}' '{root}/aside.db'", remount, failsafe=0)
+
+
+def deletion_reports_error(s, path, failed_checks):
+    """environment: the item is deleted, but the reply is lost, and so are the next replies to 'does it still exist?'"""
+    return failing_system_call(s, """
+        #include <sys/stat.h>
+        static int failedChecks = 0;
+        static int myUnlink(const char* path)
+        {
+            const int rc = unlink(path);
+            if (!strcmp(path, "%(path)s") && rc == 0)
+            {
+                failedChecks = %(count)d;
+                fprintf(stderr, "TEST deleted with error\\n");
+                errno = EIO;
+                return -1;
+            }
+            return rc;
+        }
+        static int myLstat(const char* path, struct stat* info)
+        {
+            if (!strcmp(path, "%(path)s") && failedChecks > 0) { --failedChecks; errno = EIO; return -1; }
+            return lstat(path, info);
+        }
+        REPLACE(myUnlink, unlink)
+        REPLACE(myLstat, lstat)""" % dict(path=s.root / path, count=failed_checks))
+
+
+@test
+def db2_deletion_that_works_but_reports_an_error():
+    for failed_checks in (1, 1000):  # the check after the error: 1. finds out that the item is gone 2. fails, too
+        s = Scenario("db2-lost-reply")
+        reverted_change(s)
+        r = s.run("act=dir:r:x.bin", env=deletion_reports_error(s, "R/x.bin", failed_checks), failsafe=0, delete="permanent")
+        expect("TEST deleted with error" in r.out and "errors=1 " in r.out, "test setup", r)
+        source_survives_next_sync(s, r)
+
+        s = changed_link("db2-lost-reply-link")
+        r = s.run("act=dir:r:ln", env=deletion_reports_error(s, "R/ln", failed_checks), failsafe=0, symlinks="link", delete="permanent")
+        expect("TEST deleted with error" in r.out and "errors=1 " in r.out, "test setup", r)
+        link_survives_next_sync(s, r)
+
+
+@test
+def db2_control_failed_deletion_keeps_database_entry():
+    """The old target is still there: nothing was lost, so the last synchronous state stays known."""
+    s = Scenario("db2-not-deleted")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chflags uchg '{s.R}/x.bin'", failsafe=0, delete="permanent")
+    unlock(s, s.R / "x.bin")
+    expect("errors=1 " in r.out and s.read("R/x.bin") == "unwanted change", "test setup: the deletion should have failed", r)
+    r = s.run(plan=1)
+    expect(r.has("PLAN    overwrite-left"), "the change on the right is not recognized any more", r)
+
+
 # ------------------------------------------------ database-3: names that differ in case only ------------------------------------------------
 def case_insensitive_target(s):
     s.R = other_volume(s)

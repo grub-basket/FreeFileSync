@@ -897,7 +897,7 @@ void fff::redetermineSyncDirection(const std::vector<std::pair<BaseFolderPair*, 
             }
     );
 
-    std::vector<const BaseFolderPair*> baseFoldersForDbLoad;
+    std::vector<BaseFolderPair*> baseFoldersForDbLoad;
     for (const auto& [baseFolder, dirCfg] : directCfgs)
         if (std::get_if<DirectionByChange>(&dirCfg.dirs))
         {
