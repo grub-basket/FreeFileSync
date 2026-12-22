@@ -283,6 +283,7 @@ struct AbstractFileSystem //THREAD-SAFETY: "const" member functions must model t
                                                 bool transactionalCopy,
                                                 //if target is existing user *must* implement deletion to avoid undefined behavior
                                                 //if transactionalCopy == true, full read access on source had been proven at this point, so it's safe to delete it.
+                                                //- otherwise (or if hasNativeTransactionalCopy()): only the first block was read; see testReadAccess()
                                                 const std::function<void()>& onDeleteTargetFile /*throw X*/,
                                                 //accummulated delta != file size! consider ADS, sparse, compressed files
                                                 const zen::IoCallback& notifyUnbufferedIO /*throw X*/,
@@ -355,6 +356,11 @@ protected:
     //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
     FileCopyResult copyFileAsStream(const AfsPath& sourcePath, const StreamAttributes& sourceAttr, //throw FileError, ErrorFileLocked, X
                                     const AbstractPath& targetPath, const zen::IoCallback& notifyUnbufferedIO /*throw X*/) const;
+
+    //make sure source can be read *before* existing target is deleted
+    //default implementation: read first block
+    virtual void testReadAccess(const AfsPath& sourcePath, const AbstractPath& targetPath, //throw FileError, ErrorFileLocked, X
+                                const zen::IoCallback& notifyUnbufferedIO /*throw X*/) const;
 
 
     std::wstring generateMoveErrorMsg(const AfsPath& pathFrom, const AbstractPath& pathTo) const

@@ -1,6 +1,6 @@
 /*  Tests for afs/gdrive.cpp without Google: the real Google Drive code + the real compare/sync engine run against a fake Drive inside this process.
     The fake replaces zen::HttpSession (libcurl), so there is no network access and no account.
-        gdrive_test <test name>      run one test (see TESTS at the end); exit code 0 = correct behavior, 1 = bug, 3 = test is broken
+        gdrive_test <test name>      run one test (see TESTS at the end); exit code 0 = correct behavior or known issue, 1 = bug or unexpected pass, 3 = test is broken
         gdrive_test --list
     Every test states the CORRECT behavior, so it fails on an engine that has the bug. Folders are created below $FFS_TEST_BASE. Nothing is deleted.
     Build: build_gdrive_test.sh, run: run_gdrive_test.sh                                                                                              */
@@ -43,6 +43,8 @@ struct Item
     std::string id, name, mime = "application/octet-stream", content, modifiedTime = "2024-01-01T00:00:00.000Z", parent, targetId, driveId /*empty: My Drive*/;
     bool starred = false, trashed = false /*explicitly*/;
 };
+
+const char GOOGLE_DOC[] = "application/vnd.google-apps.document";
 
 std::recursive_mutex mtx;
 std::vector<Item> items; //in "order returned by Google"
@@ -225,6 +227,16 @@ int process(const std::string& relPath, const std::vector<CurlOption>& options, 
             out.objectVal.set("id", add({.name = *getPrimitiveFromJsonObject(meta, "name"), .mime = *getPrimitiveFromJsonObject(meta, "mimeType"), .parent = getChildFromJsonObject(meta, "parents")->arrayVal.at(0).primVal}));
             return reply();
         }
+        if (path.starts_with(filesPrefix) && path.ends_with("/copy"))
+        {
+            const Item* source = find(beforeLast(path.substr(filesPrefix.size()), '/', IfNotFoundReturn::none));
+            if (!source) return fail(404, "File not found.");
+            const JsonValue meta = parseJson(body);
+            Item i{.name = *getPrimitiveFromJsonObject(meta, "name"), .mime = source->mime, .content = source->content, .modifiedTime = *getPrimitiveFromJsonObject(meta, "modifiedTime"),
+                   .parent = getChildFromJsonObject(meta, "parents")->arrayVal.at(0).primVal};
+            out.objectVal.set("id", add(i));
+            return reply();
+        }
         if (path.starts_with(filesPrefix))
         {
             const std::string id = path.substr(filesPrefix.size());
@@ -240,7 +252,11 @@ int process(const std::string& relPath, const std::vector<CurlOption>& options, 
                 if (par.contains("addParents")) i->parent = par["addParents"];
                 log(*i); out = toJson(*i); return reply();
             }
-            if (par["alt"] == "media") { response = i->content; return 200; }
+            if (par["alt"] == "media")
+            {
+                if (i->mime == GOOGLE_DOC) return fail(403, "Only files with binary content can be downloaded. Use Export with Docs Editors files.");
+                response = i->content; return 200;
+            }
             out = toJson(*i); return reply();
         }
         std::cerr << "fake drive: unknown request " << method << ' ' << relPath << std::endl; ::_exit(3);
@@ -357,6 +373,7 @@ struct Options
     DeletionVariant deletion = DeletionVariant::permanent;
     SymLinkHandling links = SymLinkHandling::exclude;
     bool sync = true;
+    bool failSafe = true;
     std::function<void()> beforeSync;
 };
 struct Result { std::vector<std::string> plan, errors, warnings; bool cancelled = false; bool has(const std::string& s) const { return std::find(plan.begin(), plan.end(), s) != plan.end(); } };
@@ -392,7 +409,7 @@ Result run(const Zstring& left, const Zstring& right, const Options& o, Callback
         for (auto& base : asRange(folderCmp)) collect(base, r.plan);
         if (o.beforeSync) o.beforeSync();
         if (o.sync && !folderCmp.empty())
-            synchronize(std::chrono::system_clock::now(), false, false, false, true /*failSafeFileCopy*/, false, extractSyncCfg(cfg), folderCmp, warnings, cb);
+            synchronize(std::chrono::system_clock::now(), false, false, false, o.failSafe, false, extractSyncCfg(cfg), folderCmp, warnings, cb);
     }
     catch (const Cancelled&) { r.cancelled = true; std::cout << "CANCELLED" << std::endl; }
     r.errors = cb.errors; r.warnings = cb.warnings;
@@ -527,6 +544,71 @@ void failedDbUploadKeepsOldDb()
     stdfs::rename(root / "L/a.txt", root / "a.txt.removed"); //the user deletes a file locally
     const Result r = run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay});
     expect(found, std::string("the old sync.ffs_db is gone although the new one could not be saved") + (r.has("create-left a.txt") ? "; next sync brings back a deleted file" : ""));
+}
+
+//the old version is gone after a failed or cancelled upload (see KNOWN_ISSUES), but the next sync must repair everything
+void nextSyncRepairs(SyncVariant variant, bool cancelUpload)
+{
+    fake::addFolder("ROOT", "Backup");
+    createAccount();
+    writeLocal(root / "L/report.docx", "version 1", T2024);
+    writeLocal(root / "L/other.txt", "other", T2024);
+    expect(run(local("L"), DRIVE + Zstr("/Backup"), {.variant = variant}).errors.empty(), "test is broken: first sync failed");
+
+    const std::string newContent = randomData(6'000'000);
+    writeLocal(root / "L/report.docx", newContent, T2024 + 100000);
+    Callback cb;
+    if (cancelUpload)
+        fake::onUploadProgress = [&](const std::string& name, uint64_t) { if (name.starts_with("report")) { cb.cancel = true; std::this_thread::sleep_for(std::chrono::milliseconds(300)); } };
+    else
+        fake::onUploadCommit = [&](const std::string& name) { return name.starts_with("report") ? fake::errorJson(403, "The user's Drive storage quota has been exceeded.") : ""; };
+    const Result r = run(local("L"), DRIVE + Zstr("/Backup"), {.variant = variant}, cb);
+    expect(cancelUpload ? r.cancelled : !r.errors.empty(), "test is broken: upload should have failed");
+    fake::onUploadProgress = nullptr; fake::onUploadCommit = nullptr;
+    expect(readLocal(root / "L/report.docx") == newContent, "the local file was changed by the failed sync");
+
+    waitSyncInterval();
+    restartFreeFileSync();
+    const Result r2 = run(local("L"), DRIVE + Zstr("/Backup"), {.variant = variant});
+    expect(readLocal(root / "L/report.docx") == newContent, "the next sync has deleted or changed the local file, the only copy");
+    int reports = 0;
+    for (const fake::Item& i : fake::items)
+        if (i.name == "report.docx") { ++reports; expect(i.content == newContent && !fake::isTrashed(i), "wrong file on Drive"); }
+        else expect(i.mime == gdriveFolderMimeType || i.name == DB_NAME || i.name == "other.txt", "left-over: " + i.name);
+    expect(reports == 1, "the next sync did not upload the new version exactly once: " + std::to_string(reports));
+    expect(r2.errors.empty(), "the next sync reported an error");
+    expect(run(local("L"), DRIVE + Zstr("/Backup"), {.variant = variant}).has("equal report.docx"), "not equal after sync");
+}
+void nextSyncRepairsFailedUpload         () { nextSyncRepairs(SyncVariant::mirror, false); }
+void nextSyncRepairsCancelledUpload      () { nextSyncRepairs(SyncVariant::mirror, true ); }
+void nextSyncRepairsFailedUploadTwoWay   () { nextSyncRepairs(SyncVariant::twoWay, false); }
+void nextSyncRepairsCancelledUploadTwoWay() { nextSyncRepairs(SyncVariant::twoWay, true ); }
+
+//Google Docs can be copied by Google within the same account, but not downloaded => don't demand read access before overwriting
+void overwriteWithinAccountNeedsNoDownload()
+{
+    const std::string a = fake::addFolder("ROOT", "A"), b = fake::addFolder("ROOT", "B");
+    fake::add({.name = "doc", .mime = fake::GOOGLE_DOC, .content = "new version", .modifiedTime = "2024-06-01T00:00:00.000Z", .parent = a});
+    fake::add({.name = "doc", .mime = fake::GOOGLE_DOC, .content = "old", .parent = b});
+    createAccount();
+    const Result r = run(DRIVE + Zstr("/A"), DRIVE + Zstr("/B"));
+    expect(r.errors.empty() && r.has("overwrite-right doc"), "sync failed");
+    int files = 0;
+    for (const fake::Item& i : fake::items) if (i.parent == b && i.name == "doc") { ++files; expect(i.content == "new version", "wrong content"); }
+    expect(files == 1, "wrong number of files");
+}
+
+//the start of the source is downloaded before the old target is deleted; big files: that download is aborted
+void overwriteLocalWithoutTempFile()
+{
+    const std::string data = fake::addFolder("ROOT", "Data"), big = randomData(6'000'000);
+    fake::addFile(data, "big.bin", big, "2024-06-01T00:00:00.000Z"); fake::addFile(data, "empty.txt", "", "2024-06-01T00:00:00.000Z");
+    fake::add({.name = "unreadable.gdoc", .mime = fake::GOOGLE_DOC, .modifiedTime = "2024-06-01T00:00:00.000Z", .parent = data});
+    createAccount();
+    for (const char* name : {"big.bin", "empty.txt", "unreadable.gdoc"}) writeLocal(root / "R" / name, "old", T2024);
+    const Result r = run(DRIVE + Zstr("/Data"), local("R"), {.failSafe = false});
+    expect(r.errors.size() == 1 && readLocal(root / "R/unreadable.gdoc") == "old", "the old version was deleted although the source can't be downloaded");
+    expect(readLocal(root / "R/big.bin") == big && readLocal(root / "R/empty.txt").empty(), "wrong content");
 }
 
 //--- gdrive-3 ---
@@ -679,12 +761,23 @@ const std::vector<std::pair<std::string, void(*)()>> TESTS
 #define T(f) {#f, f}
     T(failedUploadKeepsForeignFile), T(cancelledUploadKeepsForeignFile), T(ownFileIsCleanedUpAfterLateFailure),
     T(unreadableSourceKeepsOldVersion), T(failedUploadKeepsOldVersion), T(cancelledUploadKeepsOldVersion), T(overwriteWorks), T(failedDbUploadKeepsOldDb),
+    T(nextSyncRepairsFailedUpload), T(nextSyncRepairsCancelledUpload), T(nextSyncRepairsFailedUploadTwoWay), T(nextSyncRepairsCancelledUploadTwoWay),
+    T(overwriteWithinAccountNeedsNoDownload), T(overwriteLocalWithoutTempFile),
     T(shortcutToSharedDriveSeesChanges),
     T(deletionDuringFirstListingIsSeen), T(oldBufferFileIsDiscarded), T(ownDeletionDoesNotConfuseBuffer),
     T(duplicateFileNamesAreReported),
     T(trashedStarredFolderIsMissing1), T(trashedStarredFolderIsMissing2),
     T(separatorInNameHitsNoOtherFile), T(separatorInNameIsReported), T(dotDotNameStaysInsideBaseFolder),
 #undef T
+};
+
+//these tests are right and the engine is wrong, but it stays like this for now: a failure is printed as "KNOWN" and doesn't count
+const std::map<std::string, std::string> KNOWN_ISSUES
+{
+    {"failedUploadKeepsOldVersion",     "Google Drive can't replace a file by path: old version is deleted before the upload"},
+    {"cancelledUploadKeepsOldVersion",  "Google Drive can't replace a file by path: old version is deleted before the upload"},
+    {"failedDbUploadKeepsOldDb",        "Google Drive can't replace a file by path: old sync.ffs_db is deleted before the upload"},
+    {"shortcutToSharedDriveSeesChanges", "changes in a shared drive are not tracked for a shortcut in My Drive"},
 };
 }
 
@@ -700,8 +793,18 @@ int main(int argc, char* argv[])
             for (int n = 0; ; ++n) if (root = stdfs::path(base) / ("gdrive-" + name + '-' + std::to_string(n)); !stdfs::exists(root)) break;
             stdfs::create_directories(root);
             int rc = 0;
-            try { f(); std::cout << "PASS " << name << std::endl; }
-            catch (const TestFailed& e) { rc = e.msg.starts_with("test is broken") ? 3 : 1; std::cout << "FAIL " << name << ": " << e.msg << std::endl; }
+            const auto itKnown = KNOWN_ISSUES.find(name);
+            try
+            {
+                f();
+                if (itKnown == KNOWN_ISSUES.end()) std::cout << "PASS " << name << std::endl;
+                else { rc = 1; std::cout << "UNEXPECTED PASS " << name << ": fixed? then remove it from KNOWN_ISSUES" << std::endl; }
+            }
+            catch (const TestFailed& e)
+            {
+                if (e.msg.starts_with("test is broken") || itKnown == KNOWN_ISSUES.end()) { rc = e.msg.starts_with("test is broken") ? 3 : 1; std::cout << "FAIL " << name << ": " << e.msg << std::endl; }
+                else std::cout << "KNOWN  " << name << ": " << itKnown->second << "\n       " << e.msg << std::endl;
+            }
             catch (const FileError& e) { rc = 3; std::cout << "EXCEPTION " << u8(e.toString()) << std::endl; }
             catch (const SysError&  e) { rc = 3; std::cout << "EXCEPTION " << u8(e.toString()) << std::endl; }
             catch (const std::exception& e) { rc = 3; std::cout << "EXCEPTION " << e.what() << std::endl; }

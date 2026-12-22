@@ -3279,7 +3279,7 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
                     }
                 };
                 newFileItem.details.modTime = modTime ? *modTime : std::time(nullptr); //whatever modTime Google Drive selects will be notified after GDRIVE_SYNC_INTERVAL
-                //[!] don't leave at 0: buffered modTime will be written by gdriveMoveAndRenameItem(), e.g. when renaming sync.ffs_db.ffs_tmp!
+                //[!] don't leave at 0: buffered modTime will be written by gdriveMoveAndRenameItem()!
                 newFileItem.details.parentIds.push_back(parentId);
 
                 accessGlobalFileState(gdrivePath.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
@@ -3680,6 +3680,17 @@ private:
     }
     //----------------------------------------------------------------------------------------------------------------
 
+    void testReadAccess(const AfsPath& sourcePath, const AbstractPath& targetPath, //throw FileError, (ErrorFileLocked), X
+                        const IoCallback& notifyUnbufferedIO /*throw X*/) const override
+    {
+        if (const auto* fsTarget = dynamic_cast<const GdriveFileSystem*>(&targetPath.afsDevice.ref());
+            fsTarget && equalAsciiNoCase(gdriveLogin_.email, fsTarget->gdriveLogin_.email))
+            //see copyFileForSameAfsType(): copied by Google => nothing to download; not even possible for e.g. Google Docs!
+            getItemType(sourcePath); //throw FileError
+        else
+            AbstractFileSystem::testReadAccess(sourcePath, targetPath, notifyUnbufferedIO); //throw FileError, X
+    }
+
     //symlink handling: follow
     //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
     //=> actual behavior: 1. fails or 2. creates duplicate (unlikely)
@@ -3922,8 +3933,11 @@ private:
         catch (const SysError& e) { throw FileError(replaceCpy(_("Unable to connect to %x."), L"%x", fmtPath(getDisplayPath(AfsPath()))), e.toString()); }
     }
 
-    bool hasNativeTransactionalCopy() const override { return false; }
-    //creating a new file is transactional, but overwriting is not: requires deletion of the old file first => .ffs_tmp file needed!
+    bool hasNativeTransactionalCopy() const override { return true; }
+    //caveat: creating a new file is transactional, but overwriting is not: requires deletion of the old file first => gone if upload fails!
+    //still, don't upload to an .ffs_tmp file + rename:
+    //  - MIME type is detected during upload (from file name?) and "cannot be changed unless a new revision is uploaded"
+    //  - .ffs_tmp file may be seen by another device, and deleted *by ID* after it was renamed to its final name
     //----------------------------------------------------------------------------------------------------------------
 
     int64_t getFreeDiskSpace(const AfsPath& folderPath) const override //throw FileError, returns < 0 if not available
