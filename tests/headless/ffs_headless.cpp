@@ -192,6 +192,8 @@ int main(int argc, char* argv[])
         { setDeviceParallelOps(cfg.deviceParallelOps, lp->folderPathPhraseLeft, par); setDeviceParallelOps(cfg.deviceParallelOps, lp->folderPathPhraseRight, par); }
 
     int rc = 0;
+    initAfs({});
+    ZEN_ON_SCOPE_EXIT(teardownAfs());
     try
     {
         const auto startTime = a.contains("time") ? std::chrono::system_clock::from_time_t(std::stoll(a["time"])) : std::chrono::system_clock::now();

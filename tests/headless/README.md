@@ -9,6 +9,8 @@ The published FreeFileSync source is the Linux build with a GTK/wxWidgets GUI. T
 - `regression_test.py [test name ...]` has one test per data-safety bug. Each test states the correct behaviour, so it fails on an engine that has the bug.
 - `build_config.sh <output dir> [source root]` builds `config_driver` (`config.cpp` + `base_tools.cpp` + the engine) into the output folder of a previous `build.sh` run.
   `config_test.py [test name ...]` uses it to test configuration files: migration of old formats, merging, `GlobalSettings.xml`.
+- `ftp_test.cpp` has the FTP tests: a fake server on 127.0.0.1 that copies the reply texts of vsftpd and Pure-FTPd. It needs a driver built with `FFS_BUILD_FTP=1`
+  (use a separate output dir) and `FFS_SANDBOX_LOCALHOST=1` for `run_sandboxed.sh`; see the comment at the top of the file.
 
 Settings (environment variables):
 
@@ -25,4 +27,4 @@ Example:
 
 A folder path `remote:<local path>` or `cloud:<local path>` is handled by a stand-in for FTP/SFTP or Google Drive (see `macos_shim/stubs.cpp`): a different device type without permissions, whose files are stored in the local folder.
 
-Not covered: GUI, FTP, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
+Not covered: GUI, real FTP servers, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.

@@ -127,9 +127,17 @@ private:
 };
 }
 
-//--- afs/concrete.cpp: native paths, "remote:<local path>" and "cloud:<local path>" ---
+//--- afs/concrete.cpp: native paths, "remote:<local path>", "cloud:<local path>", and FTP in a FFS_BUILD_FTP=1 build ---
+#ifdef FFS_TEST_FTP
+#include <FreeFileSync/Source/afs/ftp.h>
+void fff::initAfs(const AfsConfig&) { ftpInit(); }
+void fff::teardownAfs() { ftpTeardown(); }
+#include <zen/http.h>
+std::wstring zen::formatHttpError(int httpStatus) { return L"HTTP status " + numberTo<std::wstring>(httpStatus); } //needed by curl_wrap.cpp, not used for FTP
+#else
 void fff::initAfs(const AfsConfig&) {}
 void fff::teardownAfs() {}
+#endif
 AbstractPath fff::getNullPath() { return createItemPathNativeNoFormatting(Zstring()); }
 AbstractPath fff::createAbstractPath(const Zstring& phrase)
 {
@@ -139,6 +147,9 @@ AbstractPath fff::createAbstractPath(const Zstring& phrase)
             const AbstractPath local = createItemPathNative(afterFirst(phrase, prefix, IfNotFoundReturn::none));
             return AbstractPath(makeSharedRef<RemoteLikeDevice>(local.afsDevice, cloud), local.afsPath);
         }
+#ifdef FFS_TEST_FTP
+    if (acceptsItemPathPhraseFtp(phrase)) return createItemPathFtp(phrase);
+#endif
     return createItemPathNative(phrase);
 }
 
