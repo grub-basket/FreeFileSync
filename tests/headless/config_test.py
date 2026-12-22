@@ -256,6 +256,33 @@ def global_unreadable_file_is_left_alone():
 
 
 @test
+def global_temporary_read_error_is_no_broken_file():
+    """the first attempt to read fails, the second one works: the file is good, so use it"""
+    s = Scenario("global-read-error")
+    g = global_settings(s)
+    run(s, "global-session", g) #same format as written by FreeFileSync
+    content = g.read_text()
+    s.env["FFS_TEST_READ_ERRORS"] = "1"
+    r = run(s, "global-session", g)
+    expect("READ-ERROR" in r.out, "test setup: no read error", r)
+    expect("LOAD-ERROR" not in r.out and "NOT-SAVING" not in r.out and g.read_text() == content, "good settings were replaced by defaults", r)
+    expect([p.name for p in s.root.iterdir() if p.is_file()] == [g.name], "a good file needs no backup", r)
+
+
+@test
+def global_read_error_and_broken_file():
+    """a file that is still broken when read again gets its backup; the same for a valid XML file that contains something else"""
+    for content in ("<?xml broken", '<?xml version="1.0" encoding="utf-8"?><FreeFileSync XmlType="GUI" XmlFormat="23"/>'):
+        for errors in "01":
+            s = Scenario("global-read-error-broken")
+            g = global_settings(s)
+            g.write_text(content)
+            s.env["FFS_TEST_READ_ERRORS"] = errors
+            r = run(s, "global-session", g)
+            expect("LOAD-ERROR" in r.out and "NOT-SAVING" not in r.out and s.read("GlobalSettings.xml.bak1") == content, "no backup of the broken file", r)
+
+
+@test
 def global_first_start_creates_no_backup():
     s = Scenario("global-first")
     g = s.root / "GlobalSettings.xml"

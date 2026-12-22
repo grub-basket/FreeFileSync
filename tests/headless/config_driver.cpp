@@ -11,11 +11,30 @@
                                                                               finally this instance saves.
         actions: run=<cfg>@<time>  insync=<cfg>@<time>  add=<cfg>  remove=<cfg>  verify  nowarn  progress=<width>
         other:broken-batch   the settings file gets broken, then a batch job starts and ends: it replaces the file by default settings
-    The global-* commands use the load/save functions called by application.cpp and main_dlg.cpp, which need wxWidgets and can't be built here.   */
+    The global-* commands use the load/save functions called by application.cpp and main_dlg.cpp, which need wxWidgets and can't be built here.
+    FFS_TEST_READ_ERRORS=<n>: the first n times that a configuration file is loaded fail with a (temporary) read error   */
 #define main ffs_headless_main
 #include "ffs_headless.cpp"
 #undef main
+#include <zenxml/xml.h>
+
+namespace zen
+{
+XmlDoc loadXmlTest(const Zstring& filePath) //throw FileError
+{
+    static int errorsLeft = [] { const char* v = ::getenv("FFS_TEST_READ_ERRORS"); return v ? std::atoi(v) : 0; }();
+    if (errorsLeft > 0)
+    {
+        --errorsLeft;
+        std::cout << "READ-ERROR" << std::endl;
+        throw FileError(L"temporary read error");
+    }
+    return loadXml(filePath); //throw FileError
+}
+}
+#define loadXml loadXmlTest
 #include <FreeFileSync/Source/config.cpp>
+#undef loadXml
 
 Zstring fff::getResourceDirPath() { return Zstr("/ffs-test-resources"); }
 Zstring fff::getConfigDirPath  () { const char* v = ::getenv("FFS_TEST_ROOT"); return v ? v : "/nonexistent"; }
