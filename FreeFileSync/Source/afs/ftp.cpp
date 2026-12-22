@@ -539,6 +539,10 @@ public:
             throw SysError(formatSystemError("curl_easy_perform", formatCurlStatusCode(rcPerf), errorMsg));
         }
 
+        for (const std::string_view line : splitFtpResponse(headerData))
+            if (startsWith(line, "220 (vsFTPd ")) //welcome message (only available when libcurl creates a new connection)
+                isVsftpd_ = true;
+
         lastSuccessfulUseTime_ = std::chrono::steady_clock::now();
         return headerData;
     }
@@ -663,6 +667,12 @@ public:
         return socketUsesUtf8_;
     }
 
+    bool isVsftpd() //throw SysError
+    {
+        initUtf8(); //throw SysError, SysErrorFtpProtocol; make sure we're connected: getFeatureSupport() might have used globalServerFeatures_ only!
+        return isVsftpd_; //false negatives possible: welcome message can be customized
+    }
+
     bool isHealthy() const
     {
         return std::chrono::steady_clock::now() - lastSuccessfulUseTime_ <= FTP_SESSION_MAX_IDLE_TIME;
@@ -674,6 +684,10 @@ public:
 
         if (itemPath.value.empty()) //endless recursion caveat!! utfToServerEncoding() transitively depends on getServerPathInternal()
             return utfTo<std::string>(serverPath);
+
+        //CURLOPT_QUOTE sends commands unchecked: a line break would end the command early => e.g. DELE/RNTO applied to a different file!
+        if (std::any_of(serverPath.begin(), serverPath.end(), [](const Zchar c) { return c == Zstr('\r') || c == Zstr('\n') || c == Zstr('\0'); }))
+            throw SysError(L"FTP does not support line breaks in file names.");
 
         return utfToServerEncoding(serverPath); //throw SysError
     }
@@ -840,7 +854,7 @@ private:
         bool clnt = false;
         bool utf8 = false;
     };
-    using FeatureList = std::unordered_map<Zstring /*server name*/, Features, StringHashAsciiNoCase, StringEqualAsciiNoCase>;
+    using FeatureList = std::unordered_map<Zstring /*server name:port*/, Features, StringHashAsciiNoCase, StringEqualAsciiNoCase>;
 
     inline static constinit Global<Protected<FeatureList>> globalServerFeatures_; //keep outside function-scope to avoid magic statics!
 
@@ -854,9 +868,12 @@ private:
             if (!sf)
                 throw SysError(formatSystemError("FtpSession::getFeatureSupport", L"", L"Function call not allowed during application shutdown."));
 
+            //same host, different port => different server!
+            const Zstring serverId = sessionCfg_.deviceId.server + Zstr(':') + numberTo<Zstring>(sessionCfg_.deviceId.port);
+
             sf->access([&](const FeatureList& featList)
             {
-                auto it = featList.find(sessionCfg_.deviceId.server);
+                auto it = featList.find(serverId);
                 if (it != featList.end())
                     featureCache_ = it->second;
             });
@@ -867,7 +884,7 @@ private:
                 featureCache_ = parseFeatResponse(runSingleFtpCommand("*FEAT", false /*requireUtf8*/)); //throw SysError, (SysErrorFtpProtocol)
                 //used by initUtf8()! => requireUtf8 = false!!!
 
-                sf->access([&](FeatureList& feat) { feat.emplace(sessionCfg_.deviceId.server, *featureCache_); });
+                sf->access([&](FeatureList& feat) { feat.emplace(serverId, *featureCache_); });
             }
         }
         return (*featureCache_).*status;
@@ -926,6 +943,7 @@ private:
     curl_socket_t binaryEnabledSocket_ = CURL_SOCKET_BAD;
 
     bool socketUsesUtf8_ = false;
+    bool isVsftpd_ = false;
 
     ServerEncoding encoding_ = ServerEncoding::unknown;
 
@@ -1220,6 +1238,32 @@ class FtpDirectoryReader
 public:
     static std::vector<FtpItem> execute(const FtpLogin& login, const AfsPath& dirPath) //throw SysError, SysErrorFtpProtocol
     {
+        std::optional<SysError> incompleteError;
+        std::vector<FtpItem> output = readListing(login, dirPath, incompleteError); //throw SysError, SysErrorFtpProtocol
+        if (incompleteError)
+            throw* incompleteError; //never return partial results: missing items would be considered deleted!
+        return output;
+    }
+
+    //return empty if not existing
+    static std::optional<AFS::ItemType> findItem(const FtpLogin& login, const AfsPath& dirPath, const Zstring& itemName) //throw SysError, SysErrorFtpProtocol
+    {
+        std::optional<SysError> incompleteError;
+        for (const FtpItem& item : readListing(login, dirPath, incompleteError)) //throw SysError, SysErrorFtpProtocol
+            if (item.itemName == itemName) //case-sensitive comparison!
+                return item.type; //partial listing is good enough
+
+        if (incompleteError)
+            throw* incompleteError; //item might still exist
+        return std::nullopt;
+    }
+
+private:
+    FtpDirectoryReader           (const FtpDirectoryReader&) = delete;
+    FtpDirectoryReader& operator=(const FtpDirectoryReader&) = delete;
+
+    static std::vector<FtpItem> readListing(const FtpLogin& login, const AfsPath& dirPath, std::optional<SysError>& incompleteError) //throw SysError, SysErrorFtpProtocol
+    {
         std::string rawListing; //get raw FTP directory listing
 
         curl_write_callback onBytesReceived = [](/*const*/ char* buffer, size_t size, size_t nitems, void* callbackData)
@@ -1262,8 +1306,13 @@ public:
             }
             //else: use "LIST" + CURLFTPMETHOD_SINGLECWD
             //caveat: let's better not use LIST parameters: https://cr.yp.to/ftp/list.html
+            else if (session.isVsftpd()) //throw SysError
+                //exception: vsFTPd supports "-a", but hides names starting with '.' by default (force_dot_files=NO)
+                //=> would be considered deleted during next sync!
+                options.emplace_back(CURLOPT_CUSTOMREQUEST, "LIST -a");
 
-            session.perform(dirPath, true /*isDir*/, pathMethod, options, true /*requireUtf8*/); //throw SysError, SysErrorPassword, SysErrorFtpProtocol
+            const std::string& response = session.perform(dirPath, true /*isDir*/, pathMethod, options, true /*requireUtf8*/); //throw SysError, SysErrorPassword, SysErrorFtpProtocol
+            incompleteError = getIncompleteListingError(response);
 
             if (session.supportsMlsd()) //throw SysError
                 output = parseMlsd(rawListing, session); //throw SysError
@@ -1274,9 +1323,26 @@ public:
         return output;
     }
 
-private:
-    FtpDirectoryReader           (const FtpDirectoryReader&) = delete;
-    FtpDirectoryReader& operator=(const FtpDirectoryReader&) = delete;
+    //some servers report "226 success" despite sending only part of the listing, or nothing at all!
+    //don't return SysErrorFtpProtocol + 550: getItemTypeIfExistsImpl() considers this "not existing"
+    static std::optional<SysError> getIncompleteListingError(const std::string& response)
+    {
+        for (const std::string_view line : splitFtpResponse(response))
+            if (startsWith(line, "226 ") ||
+                startsWith(line, "226-")) //ignore everything else, e.g. welcome message after reconnect
+            {
+                const std::string lineUpper = getAsciiUpperCase(std::string(line));
+
+                //match known messages only! an empty listing by itself is *not* an error
+                if (contains(lineUpper, "FAILED TO OPEN DIRECTORY") || //vsFTPd:    "226 Transfer done (but failed to open directory)."
+                    contains(lineUpper, "UNABLE TO READ ["))           //Pure-FTPd: "226-Sorry, we were unable to read [folder]"
+                    return SysError(L"Server failed to read the folder. (" + utfTo<std::wstring>(line) + L')');
+
+                if (contains(lineUpper, "OUTPUT TRUNCATED TO ")) //Pure-FTPd: "226 Output truncated to 10000 matches" => see "LimitRecursion"
+                    return SysError(L"Folder contains more items than the server is configured to list. (" + utfTo<std::wstring>(line) + L')');
+            }
+        return std::nullopt;
+    }
 
     static std::vector<FtpItem> parseMlsd(const std::string& buf, FtpSession& session) //throw SysError
     {
@@ -1415,10 +1481,12 @@ private:
         std::optional<int> fileOwnerGroupCount; //caveat: differentiate per item type: see alternative formats!
         std::optional<int> linkOwnerGroupCount; //
 
-        std::vector<FtpItem> output;
+        std::vector<std::pair<FtpItem, std::string_view /*blanks before name*/>> items;
 
         for (const std::string_view line : std::span(it, lines.end()))
         {
+            std::string_view nameBlanks;
+
             auto& ownerGroupCount = [&] -> std::optional<int>&
             {
                 assert(!line.empty()); //see splitFtpResponse()
@@ -1439,7 +1507,7 @@ private:
                 for (int i = 3; i-- > 0;)
                     try
                     {
-                        parseUnixLine(line, utcTimeNow, utcCurrentYear, i /*ownerGroupCount*/, session); //throw SysError
+                        parseUnixLine(line, utcTimeNow, utcCurrentYear, i /*ownerGroupCount*/, session, nameBlanks); //throw SysError
                         return i;
                     }
                     catch (const SysError& e)
@@ -1450,16 +1518,32 @@ private:
                 throw* firstError; //most likely the relevant one: https://freefilesync.org/forum/viewtopic.php?t=10798
             }();
 
-            const FtpItem item = parseUnixLine(line, utcTimeNow, utcCurrentYear, *ownerGroupCount, session); //throw SysError
-            if (item.itemName != Zstr(".") &&
+            FtpItem item = parseUnixLine(line, utcTimeNow, utcCurrentYear, *ownerGroupCount, session, nameBlanks); //throw SysError
+            items.emplace_back(std::move(item), nameBlanks);
+        }
+
+        //item names can start with blanks! "ls -l" uses a single separator, but what about other servers?
+        //=> the smallest number of blanks (including "." and ".." if available) is the separator, the rest belongs to the name
+        size_t separatorLen = std::string_view::npos;
+        for (const auto& [item, nameBlanks] : items)
+            separatorLen = std::min(separatorLen, nameBlanks.size());
+
+        std::vector<FtpItem> output;
+        for (auto& [item, nameBlanks] : items)
+        {
+            if (nameBlanks.size() > separatorLen)
+                item.itemName = Zstring(nameBlanks.substr(separatorLen)) + item.itemName;
+
+            if (item.itemName != Zstr(".") && //sometimes returned, e.g. by freefilesync.org
                 item.itemName != Zstr(".."))
-                output.push_back(item);
+                output.push_back(std::move(item));
         }
 
         return output;
     }
 
-    static FtpItem parseUnixLine(const std::string_view rawLine, time_t utcTimeNow, int utcCurrentYear, int ownerGroupCount, FtpSession& session) //throw SysError
+    static FtpItem parseUnixLine(const std::string_view rawLine, time_t utcTimeNow, int utcCurrentYear, int ownerGroupCount, FtpSession& session, //throw SysError
+                                 std::string_view& nameBlanks) //blanks between time/year and (trimmed) item name
     {
         /* Unix standard listing: "ls -l --all"
 
@@ -1538,7 +1622,7 @@ private:
                 throw SysError(L"Failed to parse day of month.");
             //------------------------------------------------------------------------------------
             const std::string_view timeOrYear = parser.readRange([](const char c) { return c == ':' || isDigit(c); }); //throw SysError
-            parser.readRange(&isWhiteSpace<char>);                                                               //throw SysError
+            nameBlanks = parser.readRange(&isWhiteSpace<char>);                                                  //throw SysError
 
             TimeComp timeComp;
             timeComp.month = 1 + static_cast<int>(itMonth - std::begin(months));
@@ -1587,8 +1671,6 @@ private:
             if (itemName.empty())
                 throw SysError(L"Item name not available.");
 
-            if (itemName == "." || itemName == "..") //sometimes returned, e.g. by freefilesync.org
-                return {AFS::ItemType::folder, utfTo<Zstring>(itemName), 0, 0};
             //------------------------------------------------------------------------------------
             FtpItem item;
             if (typeTag == "d")
@@ -2203,24 +2285,18 @@ private:
                 return ItemType::folder;
             }
 
-            const std::vector<FtpItem> items = [&]
-            {
-                try
-                {
-                    //don't use MLST: broken for Pure-FTPd: https://freefilesync.org/forum/viewtopic.php?t=4287
-                    return FtpDirectoryReader::execute(login_, *parentPath); //throw SysError, SysErrorFtpProtocol
-                }
-                catch (const SysError& e) //add context: error might be folder-specific
-                { throw SysError(replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(parentPath->value.empty() ? Zstr("/") : getItemName(*parentPath))) + L'\n' + e.toString()); }
-            }();
-
             const Zstring itemName = getItemName(itemPath);
             assert(!itemName.empty());
-            //is the underlying file system case-sensitive? we don't know => assume "case-sensitive"
-            //all path components (except the base folder part!) can be expected to have the right case anyway after directory traversal
-            for (const FtpItem& item : items)
-                if (item.itemName == itemName)
-                    return item.type;
+            try
+            {
+                //is the underlying file system case-sensitive? we don't know => assume "case-sensitive"
+                //all path components (except the base folder part!) can be expected to have the right case anyway after directory traversal
+                //don't use MLST: broken for Pure-FTPd: https://freefilesync.org/forum/viewtopic.php?t=4287
+                if (const std::optional<ItemType> type = FtpDirectoryReader::findItem(login_, *parentPath, itemName)) //throw SysError, SysErrorFtpProtocol
+                    return *type;
+            }
+            catch (const SysError& e) //add context: error might be folder-specific
+            { throw SysError(replaceCpy(_("Cannot read directory %x."), L"%x", fmtPath(parentPath->value.empty() ? Zstr("/") : getItemName(*parentPath))) + L'\n' + e.toString()); }
 
             throw SysError(replaceCpy(_("%x does not exist."), L"%x", fmtPath(itemName)));
         }
@@ -2249,11 +2325,7 @@ private:
                 const Zstring itemName = getItemName(itemPath);
                 assert(!itemName.empty());
 
-                for (const FtpItem& item : FtpDirectoryReader::execute(login_, *parentPath)) //throw SysError, SysErrorFtpProtocol
-                    if (item.itemName == itemName) //case-sensitive comparison! itemPath must be normalized!
-                        return item.type;
-
-                return std::nullopt;
+                return FtpDirectoryReader::findItem(login_, *parentPath, itemName); //throw SysError, SysErrorFtpProtocol; itemPath must be normalized!
             }
             catch (const SysErrorFtpProtocol& e)
             {

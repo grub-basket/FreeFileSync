@@ -18,6 +18,7 @@
 #include <wx+/popup_dlg.h>
 #include <wx+/image_resources.h>
 #include "monitor.h"
+#include "../return_codes.h"
 
 using namespace zen;
 using namespace rts;
@@ -246,7 +247,7 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
 
     TrayIconHolder trayIcon(jobname);
 
-    auto executeExternalCommand = [&](const Zstring& changedItemPath, const std::wstring& actionName) //throw FileError
+    auto executeExternalCommand = [&](const Zstring& changedItemPath, const std::wstring& actionName) //throw FileError, ErrorCommandCancelled
     {
         ::wxSetEnv(L"change_path", utfTo<wxString>(changedItemPath)); //crude way to report changed file
         ::wxSetEnv(L"change_action", actionName);                     //
@@ -256,7 +257,14 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
         {
             if (const auto& [exitCode, output] = consoleExecute(cmdLineExp, std::nullopt /*timeoutMs*/); //throw SysError, (SysErrorTimeOut)
                 exitCode != 0)
-                throw SysError(formatSystemError("", replaceCpy(_("Exit code %x"), L"%x", numberTo<std::wstring>(exitCode)), utfTo<std::wstring>(output)));
+            {
+                const std::wstring errorMsg = formatSystemError("", replaceCpy(_("Exit code %x"), L"%x", numberTo<std::wstring>(exitCode)), utfTo<std::wstring>(output));
+
+                if (exitCode == static_cast<int>(fff::FfsExitCode::cancelled)) //command is most likely FreeFileSync
+                    throw ErrorCommandCancelled(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLineExp)), errorMsg);
+
+                throw SysError(errorMsg);
+            }
         }
         catch (const SysError& e) { throw FileError(replaceCpy(_("Command %x failed."), L"%x", fmtPath(cmdLineExp)), e.toString()); }
     };
@@ -272,7 +280,7 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
             trayIcon.doUiRefreshNow(); //throw AbortMonitoring
     };
 
-    auto reportError = [&](const std::wstring& msg)
+    auto reportError = [&](const std::wstring& msg) //throw AbortMonitoring; return true if user wants to retry now
     {
         trayIcon.setMode(TrayMode::error, Zstring());
         trayIcon.clearShowErrorRequested();
@@ -288,19 +296,20 @@ rts::CancelReason rts::runFolderMonitor(const FfsRealConfig& config, const wxStr
                                                setDetailInstructions(msg), _("&Retry")))
                 {
                     case ConfirmationButton::accept: //retry
-                        return;
+                        return true;
 
                     case ConfirmationButton::cancel:
                         throw AbortMonitoring(CancelReason::requestGui);
                 }
             std::this_thread::sleep_for(UI_UPDATE_INTERVAL);
         }
+        return false;
     };
 
     try
     {
         monitorDirectories(dirNamesNonFmt, std::chrono::seconds(config.delay),
-                           executeExternalCommand /*throw FileError*/,
+                           executeExternalCommand /*throw FileError, ErrorCommandCancelled*/,
                            requestUiUpdate, //throw AbortMonitoring
                            reportError,     //
                            UI_UPDATE_INTERVAL / 2);

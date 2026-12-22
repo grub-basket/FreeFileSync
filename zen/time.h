@@ -269,8 +269,21 @@ Zstring formatTime(const Zchar* format, const TimeComp& tc)
         return Zstring();
 
     std::tm ctc = impl::toClibTimeComponents(tc);
-    std::mktime(&ctc); //unfortunately std::strftime() needs all elements of "struct tm" filled, e.g. tm_wday, tm_yday
-    //note: although std::mktime() explicitly expects "local time", calculating weekday and day of year *should* be time-zone and DST independent
+
+    //unfortunately std::strftime() needs all elements of "struct tm" filled, e.g. tm_wday, tm_yday
+    //caveat: std::mktime() expects "local time" and changes hour/day if they fall into a DST gap, but "tc" may be UTC! => work on copies, never touch date and time of "ctc"
+    std::tm ctcUtc = ctc;
+    ctcUtc.tm_isdst = 0;
+    ctcUtc.tm_year -= 400 * numeric::intDivFloor(ctcUtc.tm_year + 1900 - 1970, 400); //see utcToTimeT(); weekdays and leap years repeat every 400 years
+    ::timegm(&ctcUtc);
+    ctc.tm_wday = ctcUtc.tm_wday;
+    ctc.tm_yday = ctcUtc.tm_yday;
+
+    std::tm ctcLoc = ctc;
+    std::mktime(&ctcLoc); //time zone info for "%z", "%Z": only meaningful if "tc" is local time
+    ctc.tm_isdst  = ctcLoc.tm_isdst;
+    ctc.tm_gmtoff = ctcLoc.tm_gmtoff;
+    ctc.tm_zone   = ctcLoc.tm_zone;
 
     Zstring buf(256, Zstr('\0'));
     //strftime() craziness on invalid input:

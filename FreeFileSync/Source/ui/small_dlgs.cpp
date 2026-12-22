@@ -217,6 +217,7 @@ private:
     void onGdriveUserRemove(wxCommandEvent& event) override;
     void onGdriveUserSelect(wxCommandEvent& event) override;
     void gdriveUpdateDrivesAndSelect(const std::string& accountEmail, const Zstring& locationToSelect);
+    Zstring getGdriveLocation() const; //empty for "My Drive"
 
     void onDetectServerChannelLimit(wxCommandEvent& event) override;
     void onTypingPassword(wxCommandEvent& event) override;
@@ -255,6 +256,8 @@ private:
 
     const wxString txtLoading_ = L'(' + _("Loading...") + L')';
     const wxString txtMyDrive_ = _("My Drive");
+
+    Zstring gdriveLocationToSelect_; //use while no drive is selected: still loading, failed to load, or drive not found
 
     const SftpLogin sftpDefault_;
 
@@ -510,6 +513,7 @@ void CloudSetupDlg::onGdriveUserRemove(wxCommandEvent& event)
             m_listBoxGdriveUsers->Delete(selPos);
             updateGui(); //disable remove user button
             m_listBoxGdriveDrives->Clear();
+            gdriveLocationToSelect_.clear();
         }
         catch (const FileError& e)
         {
@@ -533,6 +537,8 @@ void CloudSetupDlg::onGdriveUserSelect(wxCommandEvent& event)
 
 void CloudSetupDlg::gdriveUpdateDrivesAndSelect(const std::string& accountEmail, const Zstring& locationToSelect)
 {
+    gdriveLocationToSelect_ = locationToSelect;
+
     m_listBoxGdriveDrives->Clear();
     m_listBoxGdriveDrives->Append(txtLoading_);
 
@@ -545,11 +551,13 @@ void CloudSetupDlg::gdriveUpdateDrivesAndSelect(const std::string& accountEmail,
         }
         catch (const FileError& e) { return e; }
     },
-                           [this, accountEmail, locationToSelect](std::variant<std::vector<Zstring /*locationName*/>, FileError>&& result)
+                           [this, accountEmail](std::variant<std::vector<Zstring /*locationName*/>, FileError>&& result)
     {
         if (const int selPos = m_listBoxGdriveUsers->GetSelection();
             selPos == wxNOT_FOUND || utfTo<std::string>(m_listBoxGdriveUsers->GetString(selPos)) != accountEmail)
             return; //different accountEmail selected in the meantime!
+
+        gdriveLocationToSelect_ = getGdriveLocation(); //same account loaded twice? => preserve user selection made in the meantime
 
         m_listBoxGdriveDrives->Clear();
 
@@ -565,7 +573,7 @@ void CloudSetupDlg::gdriveUpdateDrivesAndSelect(const std::string& accountEmail,
             for (const Zstring& itemLabel : locationNames)
                 m_listBoxGdriveDrives->Append(utfTo<wxString>(itemLabel));
 
-            const wxString labelToSelect = locationToSelect.empty() ? txtMyDrive_ : utfTo<wxString>(locationToSelect);
+            const wxString labelToSelect = gdriveLocationToSelect_.empty() ? txtMyDrive_ : utfTo<wxString>(gdriveLocationToSelect_);
 
             if (const int selPos = m_listBoxGdriveDrives->FindString(labelToSelect, true /*caseSensitive*/);
                 selPos != wxNOT_FOUND)
@@ -575,6 +583,21 @@ void CloudSetupDlg::gdriveUpdateDrivesAndSelect(const std::string& accountEmail,
             }
         }
     });
+}
+
+
+Zstring CloudSetupDlg::getGdriveLocation() const
+{
+    if (const int selPos = m_listBoxGdriveDrives->GetSelection();
+        selPos != wxNOT_FOUND)
+    {
+        const wxString& locationName = m_listBoxGdriveDrives->GetString(selPos);
+        if (locationName == txtMyDrive_)
+            return Zstring();
+        if (locationName != txtLoading_)
+            return utfTo<Zstring>(locationName);
+    }
+    return gdriveLocationToSelect_; //[!] don't silently fall back to "My Drive"
 }
 
 
@@ -822,15 +845,7 @@ AbstractPath CloudSetupDlg::getFolderPath() const
                 selPos != wxNOT_FOUND)
             {
                 login.email = utfTo<std::string>(m_listBoxGdriveUsers->GetString(selPos));
-
-                if (const int selPos2 = m_listBoxGdriveDrives->GetSelection();
-                    selPos2 != wxNOT_FOUND)
-                {
-                    if (const wxString& locationName = m_listBoxGdriveDrives->GetString(selPos2);
-                        locationName != txtMyDrive_ &&
-                        locationName != txtLoading_)
-                        login.locationName = utfTo<Zstring>(locationName);
-                }
+                login.locationName = getGdriveLocation();
             }
             login.timeoutSec = m_spinCtrlTimeout->GetValue();
             return AbstractPath(condenseToGdriveDevice(login), serverRelPath); //noexcept

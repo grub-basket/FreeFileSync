@@ -653,6 +653,22 @@ std::vector<SharedRef<BaseFolderPair>> ComparisonBuffer::compareByContent(const 
 
 //-----------------------------------------------------------------------------------------------
 
+//used to associate left and right items: ignore upper/lower case, leading/trailing space, Unicode normal form
+Zstring getCanonicalName(const Zstring& itemName) { return trimCpy(getUpperCase(itemName)); }
+
+
+Zstring getCanonicalRelPath(const Zstring& relPath)
+{
+    Zstring output;
+    split(relPath, FILE_NAME_SEPARATOR, [&](const ZstringView itemName)
+    {
+        output += getCanonicalName(Zstring(itemName));
+        output += FILE_NAME_SEPARATOR;
+    });
+    return output;
+}
+
+
 class MergeSides
 {
 public:
@@ -666,11 +682,11 @@ public:
         MergeSides inst(errorsByRelPathL, errorsByRelPathR, undefinedFilesOut, undefinedSymlinksOut);
 
         const Zstringc* errorMsg = nullptr;
-        if (auto it = inst.errorsByRelPathL_.find(Zstring()); //empty path if read-error for whole base directory
-            it != inst.errorsByRelPathL_.end())
+        if (auto it = errorsByRelPathL.find(Zstring()); //empty path if read-error for whole base directory
+            it != errorsByRelPathL.end())
             errorMsg = &it->second;
-        else if (auto it2 = inst.errorsByRelPathR_.find(Zstring());
-                 it2 != inst.errorsByRelPathR_.end())
+        else if (auto it2 = errorsByRelPathR.find(Zstring());
+                 it2 != errorsByRelPathR.end())
             errorMsg = &it2->second;
 
         inst.mergeFolders(lhs, rhs, errorMsg, output);
@@ -681,10 +697,19 @@ private:
                const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR,
                std::vector<FilePair*>& undefinedFilesOut,
                std::vector<SymlinkPair*>& undefinedSymlinksOut) :
-        errorsByRelPathL_(errorsByRelPathL),
-        errorsByRelPathR_(errorsByRelPathR),
+        errorsByCanonicalPathL_(getErrorsByCanonicalPath(errorsByRelPathL)),
+        errorsByCanonicalPathR_(getErrorsByCanonicalPath(errorsByRelPathR)),
         undefinedFiles_(undefinedFilesOut),
         undefinedSymlinks_(undefinedSymlinksOut) {}
+
+    static std::unordered_map<Zstring, Zstringc> getErrorsByCanonicalPath(const std::unordered_map<Zstring, Zstringc>& errorsByRelPath)
+    {
+        std::unordered_map<Zstring, Zstringc> output;
+        for (const auto& [relPath, errorMsg] : errorsByRelPath)
+            if (!relPath.empty()) //read-error for whole base directory: see execute()
+                output.emplace(getCanonicalRelPath(relPath), errorMsg);
+        return output;
+    }
 
     void mergeFolders(const FolderContainer& lhs, const FolderContainer& rhs, const Zstringc* errorMsg, ContainerObject& output);
 
@@ -696,8 +721,8 @@ private:
 
     const Zstringc* checkFailedRead(FileSystemObject& fsObj, const Zstringc* errorMsg);
 
-    const std::unordered_map<Zstring, Zstringc>& errorsByRelPathL_; //base-relative paths or empty if read-error for whole base directory
-    const std::unordered_map<Zstring, Zstringc>& errorsByRelPathR_; //
+    const std::unordered_map<Zstring, Zstringc> errorsByCanonicalPathL_; //see getCanonicalRelPath()
+    const std::unordered_map<Zstring, Zstringc> errorsByCanonicalPathR_; //
     std::vector<FilePair*>& undefinedFiles_;
     std::vector<SymlinkPair*>& undefinedSymlinks_;
 };
@@ -708,11 +733,14 @@ const Zstringc* MergeSides::checkFailedRead(FileSystemObject& fsObj, const Zstri
 {
     if (!errorMsg)
     {
-        const std::unordered_map<Zstring, Zstringc>& errorsByRelPath = selectParam<side>(errorsByRelPathL_, errorsByRelPathR_);
+        const std::unordered_map<Zstring, Zstringc>& errorsByCanonicalPath = selectParam<side>(errorsByCanonicalPathL_, errorsByCanonicalPathR_);
 
-        if (!errorsByRelPath.empty()) //only pay for relPath construction when needed
-            if (const auto it = errorsByRelPath.find(fsObj.getRelativePath<side>());
-                it != errorsByRelPath.end())
+        /* an item that failed to read is missing on its side, so all we have might be the *other* side's item name
+            => compare names just like matchFolders(), or the counterpart looks like a surplus item and is deleted!
+            => also affects items that are only similar to the failed one: fine, better safe than sorry             */
+        if (!errorsByCanonicalPath.empty()) //only pay for relPath construction when needed
+            if (const auto it = errorsByCanonicalPath.find(getCanonicalRelPath(fsObj.getRelativePath<side>()));
+                it != errorsByCanonicalPath.end())
                 errorMsg = &it->second;
     }
 
@@ -789,8 +817,6 @@ void matchFolders(const MapType& mapLeft, const MapType& mapRight, ProcessLeftOn
     };
     std::vector<FileRef> fileList;
     fileList.reserve(mapLeft.size() + mapRight.size()); //perf: ~5% shorter runtime
-
-    auto getCanonicalName = [](const Zstring& name) { return trimCpy(getUpperCase(name)); };
 
     for (const auto& item : mapLeft ) fileList.push_back({getCanonicalName(item.first), &item, SelectSide::left});
     for (const auto& item : mapRight) fileList.push_back({getCanonicalName(item.first), &item, SelectSide::right});
@@ -1019,17 +1045,35 @@ SharedRef<BaseFolderPair> ComparisonBuffer::performComparison(const ResolvedFold
         excludeFilterFailedRead += Zstr("*\n");
     else
     {
-        for (const auto& [relPath, errorMsg] : failedReadsL)
+        auto addExclusion = [&](Zstring relPath)
+        {
+            //somewhat obscure, but it's possible on Linux file systems to have e.g. a backslash, pipe or line break as part of a file name
+            //=> avoid misinterpretation when parsing the filter phrase in PathFilter (see path_filter.cpp::parseFilterPhrase())
+            if constexpr (FILE_NAME_SEPARATOR != Zstr('/' )) replace(relPath, Zstr('/'),  Zstr('?'));
+            if constexpr (FILE_NAME_SEPARATOR != Zstr('\\')) replace(relPath, Zstr('\\'), Zstr('?'));
+            replace(relPath, FILTER_ITEM_SEPARATOR, Zstr('?'));
+            replace(relPath, Zstr('\n'), Zstr('?'));
+            replace(relPath, Zstr('*'),  Zstr('?')); //don't match more than needed
+
+            //characters having a special meaning at the begin/end of a filter item only: white space is trimmed, ':' is the file-only tag
+            const Zstring trimmedLeft = trimCpy(relPath, TrimSide::left);
+            relPath = Zstring(relPath.size() - trimmedLeft.size(), Zstr('?')) + trimmedLeft;
+
+            const Zstring trimmedRight = trimCpy(relPath, TrimSide::right);
+            relPath = trimmedRight + Zstring(relPath.size() - trimmedRight.size(), Zstr('?'));
+
+            if (endsWith(relPath, Zstr(':')))
+                relPath = beforeLast(relPath, Zstr(':'), IfNotFoundReturn::none) + Zstr('?');
+
             excludeFilterFailedRead += relPath + Zstr('\n'); //exclude item AND (potential) child items!
+        };
+
+        for (const auto& [relPath, errorMsg] : failedReadsL)
+            addExclusion(relPath);
 
         for (const auto& [relPath, errorMsg] : failedReadsR)
-            excludeFilterFailedRead += relPath + Zstr('\n');
+            addExclusion(relPath);
     }
-
-    //somewhat obscure, but it's possible on Linux file systems to have a backslash as part of a file name
-    //=> avoid misinterpretation when parsing the filter phrase in PathFilter (see path_filter.cpp::parseFilterPhrase())
-    if constexpr (FILE_NAME_SEPARATOR != Zstr('/' )) replace(excludeFilterFailedRead, Zstr('/'),  Zstr('?'));
-    if constexpr (FILE_NAME_SEPARATOR != Zstr('\\')) replace(excludeFilterFailedRead, Zstr('\\'), Zstr('?'));
 
 
     SharedRef<BaseFolderPair> output = makeSharedRef<BaseFolderPair>(fp.folderPathLeft,

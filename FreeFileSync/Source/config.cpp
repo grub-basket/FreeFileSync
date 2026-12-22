@@ -1169,36 +1169,43 @@ void readConfig(const XmlIn& in, MainConfiguration& mainCfg, int formatVer)
 
     readConfig(in["Synchronize"], mainCfg.syncCfg, mainCfg.deviceParallelOps, formatVer);
 
-    if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
-        if (mainCfg.cmpCfg.compareVar == CompareVariant::content ||
-            mainCfg.cmpCfg.compareVar == CompareVariant::size)
-            if (std::string varName;
-                in["Synchronize"]["Variant"](varName))
-            {
-                if (varName == "Update")
-                    std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).rightNewer = SyncDirection::right;
-                else if (varName == "Custom")
-                {
-                    SyncDirection different = SyncDirection::none;
-                    in["Synchronize"]["CustomDirections"]["Different"](different);
-
-                    std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).leftNewer =
-                        std::get<DirectionByDiff>(mainCfg.syncCfg.directionCfg.dirs).rightNewer = different;
-                }
-            }
-
-    if (formatVer < 23) //TODO: remove if parameter migration after some time! 2023-08-24
+    auto migrateGlobalDirections = [&](SyncDirectionConfig& dirCfg, CompareVariant compareVar)
     {
-        bool detectMovedFiles = false;
-        in["Synchronize"]["DetectMovedFiles"](detectMovedFiles);
-        if (detectMovedFiles)
-            if (getSyncVariant(mainCfg.syncCfg.directionCfg) == SyncVariant::mirror)
-            {
-                if (const DirectionByDiff* diffDirs = std::get_if<DirectionByDiff>(&mainCfg.syncCfg.directionCfg.dirs))
-                    mainCfg.syncCfg.directionCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
-                else assert(false);
-            }
-    }
+        if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
+            if (compareVar == CompareVariant::content ||
+                compareVar == CompareVariant::size)
+                if (std::string varName;
+                    in["Synchronize"]["Variant"](varName))
+                {
+                    if (varName == "Update")
+                        std::get<DirectionByDiff>(dirCfg.dirs).rightNewer = SyncDirection::right;
+                    else if (varName == "Custom")
+                        if (compareVar == mainCfg.cmpCfg.compareVar ||
+                            in["Synchronize"]["CustomDirections"]["Different"]) //may be missing if not needed for the global comparison variant
+                        {
+                            SyncDirection different = SyncDirection::none;
+                            in["Synchronize"]["CustomDirections"]["Different"](different);
+
+                            std::get<DirectionByDiff>(dirCfg.dirs).leftNewer =
+                                std::get<DirectionByDiff>(dirCfg.dirs).rightNewer = different;
+                        }
+                }
+
+        if (formatVer < 23) //TODO: remove if parameter migration after some time! 2023-08-24
+        {
+            bool detectMovedFiles = false;
+            in["Synchronize"]["DetectMovedFiles"](detectMovedFiles);
+            if (detectMovedFiles)
+                if (getSyncVariant(dirCfg) == SyncVariant::mirror)
+                {
+                    if (const DirectionByDiff* diffDirs = std::get_if<DirectionByDiff>(&dirCfg.dirs))
+                        dirCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
+                    else assert(false);
+                }
+        }
+    };
+    const SyncDirectionConfig globalDirCfgOld = mainCfg.syncCfg.directionCfg;
+    migrateGlobalDirections(mainCfg.syncCfg.directionCfg, mainCfg.cmpCfg.compareVar);
 
     readConfig(in["Filter"], mainCfg.globalFilter);
 
@@ -1246,6 +1253,18 @@ void readConfig(const XmlIn& in, MainConfiguration& mainCfg, int formatVer)
                             lpc.localSyncCfg->directionCfg.dirs = getChangesDirDefault(*diffDirs); //convert to "changes"-based mirror, so that move detection is enabled
                         else assert(false);
                     }
+            }
+
+        if (formatVer < 20) //TODO: remove if parameter migration after some time! 2023-08-09
+            if (lpc.localCmpCfg && !lpc.localSyncCfg)
+            {
+                //the global directions were migrated for the global comparison variant => does the result also fit the local one?
+                SyncConfig syncCfg = mainCfg.syncCfg;
+                syncCfg.directionCfg = globalDirCfgOld;
+                migrateGlobalDirections(syncCfg.directionCfg, lpc.localCmpCfg->compareVar);
+
+                if (syncCfg != mainCfg.syncCfg)
+                    lpc.localSyncCfg = syncCfg;
             }
 
         if (firstItem)
@@ -1746,7 +1765,11 @@ std::pair<FfsGuiConfig, std::wstring /*warningMsg*/> fff::readAnyConfig(const st
                             _("Unexpected file extension:") + L' ' + fmtPath(getFileExtension(filePath)) + L'\n' +
                             _("Expected:") + L" ffs_gui, ffs_batch");
 
-    return {merge(guiCfgs), trimCpy(warningMsgAll)};
+    std::wstring warningMsgMerge;
+    const FfsGuiConfig cfgOut = merge(guiCfgs, warningMsgMerge);
+    warningMsgAll += warningMsgMerge;
+
+    return {cfgOut, trimCpy(warningMsgAll)};
 }
 
 //################################################################################################
@@ -2119,6 +2142,201 @@ void fff::writeConfig(const FfsBatchConfig& cfg, const Zstring& filePath)
 void fff::writeConfig(const GlobalConfig& cfg, const Zstring& filePath)
 {
     ::writeConfig(cfg, "GLOBAL", XML_FORMAT_GLOBAL_CFG, filePath); //throw FileError
+}
+
+
+namespace
+{
+//returns new file path
+Zstring renameBrokenConfig(const Zstring& filePath) //throw FileError
+{
+    [[maybe_unused]] const std::string content = getFileContent(filePath, nullptr /*notifyUnbufferedIO*/); //throw FileError
+    //=> file can be read, so it's the content that is broken; otherwise the error may be temporary: don't touch!
+
+    for (int i = 1;; ++i)
+        try
+        {
+            const Zstring filePathNew = filePath + Zstr(".bak") + numberTo<Zstring>(i);
+            moveAndRenameItem(filePath, filePathNew, false /*replaceExisting*/); //throw FileError, (ErrorMoveUnsupported), ErrorTargetExisting
+            return filePathNew;
+        }
+        catch (ErrorTargetExisting&) { if (i >= 1000) throw; } //keep backups of earlier errors
+}
+
+
+//returns std::nullopt if there are no settings (yet)
+std::optional<GlobalConfig> tryReadGlobalConfig(const Zstring& filePath, std::wstring& errorMsg) //throw FileError
+{
+    try
+    {
+        if (!itemExists(filePath)) //throw FileError
+            return std::nullopt;
+
+        return readGlobalConfig(filePath).first; //throw FileError
+        //ignore parsing errors: should be migration problems only *cross-fingers*
+    }
+    catch (const FileError& e)
+    {
+        try
+        {
+            const Zstring filePathNew = renameBrokenConfig(filePath); //throw FileError
+
+            errorMsg = e.toString() + L"\n\n" + replaceCpy(replaceCpy(_("Moving file %x to %y"), L"%x", fmtPath(filePath)), L"%y", fmtPath(filePathNew));
+            return std::nullopt;
+        }
+        catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
+    }
+}
+
+
+bool equalIgnoreStartTime(const LastRunStats& lhs, const LastRunStats& rhs)
+{
+    return lhs.logFilePath    == rhs.logFilePath    &&
+           lhs.syncResult     == rhs.syncResult     &&
+           lhs.itemsProcessed == rhs.itemsProcessed &&
+           lhs.bytesProcessed == rhs.bytesProcessed &&
+           lhs.totalTime      == rhs.totalTime      &&
+           lhs.errors         == rhs.errors         &&
+           lhs.warnings       == rhs.warnings;
+}
+
+
+ConfigFileItem* findConfigItem(std::vector<ConfigFileItem>& items, const Zstring& cfgFilePath)
+{
+    auto it = std::find_if(items.begin(), items.end(), [&](const ConfigFileItem& item) { return equalNativePath(item.cfgFilePath, cfgFilePath); });
+    return it == items.end() ? nullptr : &*it;
+}
+}
+
+
+GlobalConfig fff::loadGlobalConfig(Zstring& filePath, std::wstring& errorMsg)
+{
+    errorMsg.clear();
+    try
+    {
+        if (std::optional<GlobalConfig> cfg = tryReadGlobalConfig(filePath, errorMsg)) //throw FileError
+            return *cfg;
+    }
+    catch (const FileError& e)
+    {
+        errorMsg = e.toString();
+        filePath.clear();
+    }
+    return GlobalConfig();
+}
+
+
+void fff::saveGlobalConfigBatch(GlobalConfig& cfg, const GlobalConfig& cfgOnLoad, const Zstring& cfgFilePath, const Zstring& globalCfgFilePath) //throw FileError
+{
+    if (globalCfgFilePath.empty()) //see loadGlobalConfig()
+        return;
+
+    std::wstring errorMsg;
+    if (std::optional<GlobalConfig> cfgNow = tryReadGlobalConfig(globalCfgFilePath, errorMsg)) //throw FileError
+    {
+        //apply only what was changed by this batch run:
+        auto updateIfChanged = [&](bool WarningDialogs::* warning)
+        {
+            if (cfg.warnDlgs.*warning != cfgOnLoad.warnDlgs.*warning)
+                cfgNow->warnDlgs.*warning = cfg.warnDlgs.*warning;
+        };
+        updateIfChanged(&WarningDialogs::warnFolderNotExisting);
+        updateIfChanged(&WarningDialogs::warnFoldersDifferInCase);
+        updateIfChanged(&WarningDialogs::warnDependentFolderPair);
+        updateIfChanged(&WarningDialogs::warnDependentBaseFolders);
+        updateIfChanged(&WarningDialogs::warnSignificantDifference);
+        updateIfChanged(&WarningDialogs::warnNotEnoughDiskSpace);
+        updateIfChanged(&WarningDialogs::warnUnresolvedConflicts);
+        updateIfChanged(&WarningDialogs::warnRecyclerMissing);
+        updateIfChanged(&WarningDialogs::warnDirectoryLockFailed);
+        updateIfChanged(&WarningDialogs::warnVersioningFolderPartOfSync);
+
+        for (const auto& [scalePercent, layout] : cfg.dpiLayouts)
+        {
+            auto it = cfgOnLoad.dpiLayouts.find(scalePercent);
+            const auto progressDlgOld = it != cfgOnLoad.dpiLayouts.end() ? it->second.progressDlg : DpiLayout().progressDlg;
+
+            if (layout.progressDlg.size        != progressDlgOld.size ||
+                layout.progressDlg.isMaximized != progressDlgOld.isMaximized)
+                cfgNow->dpiLayouts[scalePercent].progressDlg = layout.progressDlg;
+        }
+
+        //cfg file was removed from history in the meantime? => respect user's decision
+        if (const ConfigFileItem* item = findConfigItem(cfg.mainDlg.config.fileHistory, cfgFilePath))
+            if (ConfigFileItem* itemNow = findConfigItem(cfgNow->mainDlg.config.fileHistory, cfgFilePath))
+                if (item->lastRunStats.startTime >= itemNow->lastRunStats.startTime)
+                    itemNow->lastRunStats = item->lastRunStats;
+
+        cfg = std::move(*cfgNow);
+    }
+    if (!errorMsg.empty())
+        logExtraError(errorMsg);
+
+    writeConfig(cfg, globalCfgFilePath); //throw FileError
+}
+
+
+void fff::saveGlobalConfigGui(GlobalConfig cfg, const std::vector<ConfigFileItem>& fileHistoryOnLoad, const Zstring& globalCfgFilePath) //throw FileError
+{
+    if (globalCfgFilePath.empty()) //see loadGlobalConfig()
+        return;
+
+    std::wstring errorMsg;
+    if (std::optional<GlobalConfig> cfgNow = tryReadGlobalConfig(globalCfgFilePath, errorMsg)) //throw FileError
+    {
+        std::vector<ConfigFileItem> historyOld = fileHistoryOnLoad;
+        std::vector<ConfigFileItem>& historyNow = cfgNow->mainDlg.config.fileHistory;
+        std::vector<ConfigFileItem> historyMerged;
+
+        for (ConfigFileItem item : cfg.mainDlg.config.fileHistory)
+        {
+            const ConfigFileItem* itemOld = findConfigItem(historyOld, item.cfgFilePath);
+            const ConfigFileItem* itemNow = findConfigItem(historyNow, item.cfgFilePath);
+
+            const LastRunStats statsOld = itemOld ? itemOld->lastRunStats : LastRunStats();
+            LastRunStats& stats = item.lastRunStats;
+
+            if (itemNow) //-> updated by batch job, or other GUI instance?
+            {
+                const LastRunStats& statsNow = itemNow->lastRunStats;
+                const time_t startTime = std::max(stats.startTime, statsNow.startTime);
+
+                //caveat: "startTime" is also updated without a sync: see ConfigView::setLastInSyncTime()
+                if (equalIgnoreStartTime(stats, statsOld) ? //nothing new on our side
+                    statsNow.startTime >= statsOld.startTime : //false if an earlier save failed
+                    statsNow.startTime > stats.startTime && !equalIgnoreStartTime(statsNow, statsOld))
+                    stats = statsNow;
+                stats.startTime = startTime;
+
+                if (itemOld && item.backColor == itemOld->backColor)
+                    item.backColor = itemNow->backColor;
+            }
+            else if (itemOld) //-> removed by other GUI instance: respect user's decision unless still in use
+            {
+                const std::vector<Zstring>& lastUsed = cfg.mainDlg.config.lastUsedFiles;
+
+                const bool inUse = stats.startTime != statsOld.startTime || !equalIgnoreStartTime(stats, statsOld) ||
+                                   std::any_of(lastUsed.begin(), lastUsed.end(), [&](const Zstring& filePath) { return equalNativePath(filePath, item.cfgFilePath); });
+                if (!inUse)
+                    continue;
+            }
+
+            historyMerged.push_back(item);
+        }
+
+        //add new items of other GUI instances, but not the ones that were removed by *this* instance
+        for (const ConfigFileItem& itemNow : historyNow)
+            if (historyMerged.size() < cfg.mainDlg.config.histItemsMax &&
+                !findConfigItem(cfg.mainDlg.config.fileHistory, itemNow.cfgFilePath) &&
+                !findConfigItem(historyOld,                     itemNow.cfgFilePath))
+                historyMerged.push_back(itemNow);
+
+        cfg.mainDlg.config.fileHistory = std::move(historyMerged);
+    }
+    if (!errorMsg.empty())
+        logExtraError(errorMsg);
+
+    writeConfig(cfg, globalCfgFilePath); //throw FileError
 }
 
 

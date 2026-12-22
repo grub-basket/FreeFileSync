@@ -412,28 +412,12 @@ void Application::onEnterEventLoop()
             }
         };
 
-        const Zstring globalCfgFilePath = !globalCfgPathAlt.empty() ? globalCfgPathAlt : getGlobalConfigDefaultPath();
+        Zstring globalCfgFilePath = !globalCfgPathAlt.empty() ? globalCfgPathAlt : getGlobalConfigDefaultPath();
 
-        GlobalConfig globalCfg;
-        try
-        {
-            std::wstring warningMsg;
-            std::tie(globalCfg, warningMsg) = readGlobalConfig(globalCfgFilePath); //throw FileError
-            assert(warningMsg.empty()); //ignore parsing errors: should be migration problems only *cross-fingers*
-        }
-        catch (const FileError& e)
-        {
-            try
-            {
-                bool cfgFileExists = true;
-                try { cfgFileExists = itemExists(globalCfgFilePath); /*throw FileError*/ } //=> unclear which exception is more relevant/useless:
-                catch (const FileError& e2) { throw FileError(replaceCpy(e.toString(), L"\n\n", L'\n'), replaceCpy(e2.toString(), L"\n\n", L'\n')); }
-
-                if (cfgFileExists)
-                    throw;
-            }
-            catch (const FileError& e3) { logExtraError(e3.toString()); }
-        }
+        std::wstring globalCfgError;
+        const GlobalConfig globalCfg = loadGlobalConfig(globalCfgFilePath, globalCfgError);
+        if (!globalCfgError.empty())
+            logExtraError(globalCfgError);
 
         //late GlobalSettings.xml-dependent app initialization:
         try { setLanguage(globalCfg.programLanguage); } //throw FileError
@@ -498,6 +482,8 @@ void Application::onEnterEventLoop()
 
 void Application::runBatchMode(const FfsBatchConfig& batchCfg, const Zstring& cfgFilePath, GlobalConfig globalCfg, const Zstring& globalCfgFilePath)
 {
+    const GlobalConfig globalCfgOnLoad = globalCfg;
+
     const bool allowUserInteraction = !batchCfg.batchExCfg.autoCloseSummary ||
                                       (!batchCfg.guiCfg.mainCfg.ignoreErrors && batchCfg.batchExCfg.batchErrorHandling == BatchErrorHandling::showPopup);
 
@@ -742,7 +728,7 @@ void Application::runBatchMode(const FfsBatchConfig& batchCfg, const Zstring& cf
     //---------------------------------------------------------------------------
     try //save global settings to XML: e.g. ignored warnings, last sync stats
     {
-        writeConfig(globalCfg, globalCfgFilePath); //FileError
+        saveGlobalConfigBatch(globalCfg, globalCfgOnLoad, cfgFilePath, globalCfgFilePath); //throw FileError
     }
     catch (const FileError& e)
     {

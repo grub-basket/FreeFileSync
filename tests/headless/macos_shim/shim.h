@@ -22,3 +22,5 @@ static inline int posix_fadvise(int, off_t, off_t, int) { return 0; }
 #define environ (*_NSGetEnviron())
 #include <langinfo.h>
 #define _NL_TIME_FIRST_WEEKDAY CODESET //value is not used by the tests
+
+#define LIBSSH2_ERROR_STORE_OVERFLOW (-1001) //only in the libssh2 version patched by FreeFileSync

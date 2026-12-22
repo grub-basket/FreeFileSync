@@ -285,7 +285,11 @@ struct AbstractFileSystem //THREAD-SAFETY: "const" member functions must model t
                                                 //if transactionalCopy == true, full read access on source had been proven at this point, so it's safe to delete it.
                                                 const std::function<void()>& onDeleteTargetFile /*throw X*/,
                                                 //accummulated delta != file size! consider ADS, sparse, compressed files
-                                                const zen::IoCallback& notifyUnbufferedIO /*throw X*/);
+                                                const zen::IoCallback& notifyUnbufferedIO /*throw X*/,
+                                                //optional: check the new file after copying
+                                                //- filePath != targetPath: temporary file *before* onDeleteTargetFile; cleaned up if callback throws => existing target remains untouched
+                                                //- filePath == targetPath: no temporary file was used (e.g. transactionalCopy == false) => callback is responsible for cleanup!
+                                                const std::function<void(const AbstractPath& filePath)>& onVerifyFile /*throw X*/ = nullptr);
     //already existing: fail
     //symlink handling: follow
     static void copyNewFolder(const AbstractPath& sourcePath, const AbstractPath& targetPath, bool copyFilePermissions); //throw FileError
