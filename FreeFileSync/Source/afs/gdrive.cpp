@@ -83,7 +83,7 @@ const char gdriveFolderMimeType  [] = "application/vnd.google-apps.folder";
 const char gdriveShortcutMimeType[] = "application/vnd.google-apps.shortcut"; //= symbolic link!
 
 const char DB_FILE_DESCR[] = "FreeFileSync";
-const int  DB_FILE_VERSION = 5; //2021-05-15
+const int  DB_FILE_VERSION = 6; //2026-12-21
 
 std::string getGdriveClientId    () { return ""; } // => replace with live credentials
 std::string getGdriveClientSecret() { return ""; } //
@@ -858,6 +858,7 @@ struct StarredFolderDetails
     std::string folderId;
     Zstring folderName;
     std::string sharedDriveId; //empty if on "My Drive"
+    std::chrono::steady_clock::time_point lastExistenceCheck{}; //see GdriveDrivesBuffer::prepareAccess()
 };
 std::vector<StarredFolderDetails> getStarredFolders(const GdriveAccess& access) //throw SysError
 {
@@ -2056,7 +2057,8 @@ public:
 
     void notifyFolderContent(const FileStateDelta& stateDelta, const std::string& folderId, const std::vector<GdriveItem>& childItems)
     {
-        folderContents_[folderId].isKnownFolder = true;
+        if (!stateDelta.changedIds->contains(folderId)) //else: folder was changed or even deleted in the meantime => read again during next access
+            folderContents_[folderId].isKnownFolder = true;
 
         for (const GdriveItem& item : childItems)
             notifyItemUpdated(stateDelta, item.itemId, &item.details);
@@ -2276,9 +2278,10 @@ private:
     void updateItemState(const std::string& itemId, const GdriveItemDetails* details)
     {
         auto it = itemDetails_.find(itemId);
-        if (!details == (it == itemDetails_.end()))
-            if (!details || *details == it->second) //notified changes match our current file state
-                return; //=> avoid misleading changeLog_ entries after Google Drive sync!!!
+        if (details && it != itemDetails_.end() && *details == it->second) //notified changes match our current file state
+            return; //=> avoid misleading changeLog_ entries after Google Drive sync!!!
+        //[!] deletion of unknown item: don't return! item might be part of a folder listing currently in progress => notifyItemUpdated() needs to know
+        //    (harmless for echo of our own deletion: notifyItemUpdated() finds that "not existing" matches our current file state)
 
         //update change logs (and clean up obsolete entries)
         std::erase_if(changeLog_, [&](std::weak_ptr<ItemIdDelta>& weakPtr)
@@ -2392,6 +2395,8 @@ public:
 
     GdriveFileState& all() { return fileState_; }
 
+    const std::string& getLocationRootId() const { return locationRootId_; }
+
 private:
     GdriveFileState& fileState_;
     const std::string locationRootId_;
@@ -2471,10 +2476,32 @@ public:
         if (fileState.all().syncIsDue())
             fileState.all().syncWithGoogle(); //throw SysError
 
+        checkStarredFolderExists(fileState); //throw SysError
+
         return {fileState, fileState.all().registerFileStateDelta()};
     }
 
 private:
+    //starred folder deleted/trashed (maybe via parent folder) since last starredFolders_ update? => must fail: don't pretend it's existing, but empty!
+    void checkStarredFolderExists(GdriveFileStateAtLocation& fileState) //throw SysError
+    {
+        for (StarredFolderDetails& sfd : starredFolders_)
+            if (sfd.folderId == fileState.getLocationRootId())
+                if (sfd.lastExistenceCheck <= fileState.all().lastSyncTime_) //check again after each sync (also if triggered via different location)
+                {
+                    try
+                    {
+                        getItemDetails(sfd.folderId, accessBuf_.getAccessToken()); //throw SysError
+                    }
+                    catch (SysError&)
+                    {
+                        lastSyncTime_ = {}; //update starredFolders_ during next access
+                        throw;
+                    }
+                    sfd.lastExistenceCheck = std::chrono::steady_clock::now();
+                }
+    }
+
     bool syncIsDue() const { return std::chrono::steady_clock::now() >= lastSyncTime_ + GDRIVE_SYNC_INTERVAL; }
 
     void syncWithGoogle() //throw SysError
@@ -2823,7 +2850,8 @@ private:
             const int streamVersion = readNumber<int32_t>(streamIn); //throw SysErrorUnexpectedEos
 
             if (streamVersion == DB_FILE_VERSION ||
-                streamVersion == 4) //TODO: remove migration code at some time! 2021-05-15
+                streamVersion == 5 || //TODO: remove migration code at some time! 2026-12-21
+                streamVersion == 4)   //TODO: remove migration code at some time! 2021-05-15
             {
                 const std::string& uncompressedStream = decompress({streamIn.buf().begin() + streamIn.pos(), streamIn.buf().end()}); //throw SysError
                 MemoryStreamIn streamInBody(uncompressedStream);
@@ -2833,7 +2861,7 @@ private:
                 auto drivesBuf = [&]
                 {
                     //TODO: remove migration code at some time! 2021-05-15
-                    if (streamVersion <= 4) //fully discard old state due to revamped shared drive handling
+                    if (streamVersion <= 5) //fully discard old state: v4: revamped shared drive handling; v5: may contain files already deleted on Google Drive
                         return makeSharedRef<GdriveDrivesBuffer>(accessBuf.ref()); //throw SysError
                     else
                         return makeSharedRef<GdriveDrivesBuffer>(streamVersion, streamInBody, accessBuf.ref()); //throw SysError
@@ -3011,9 +3039,38 @@ private:
     {
         const std::vector<GdriveItem>& childItems = GetDirDetails({gdriveLogin_, folderPath})().childItems; //throw FileError
 
+        //Google Drive allows item names that can't be mapped to a unique file path => report + skip: never access (or even delete) the wrong item!
+        auto reportUnusableName = [&](const Zstring& itemName, const std::wstring& errorMsg, const Zstring& itemNameExclude /*will be excluded on both sides*/) //throw X
+        {
+            tryReportingItemError([&] //throw X
+            {
+                throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x",
+                                           fmtPath(getGdriveDisplayPath({gdriveLogin_, AfsPath(appendPath(folderPath.value, itemName))}))), errorMsg);
+            }, cb, itemNameExclude);
+        };
+
+        std::map<Zstring, std::set<std::string /*itemId*/>, LessNativePath> itemIdsByName; //files, folders, and shortcuts share the same namespace
+        for (const GdriveItem& item : childItems)
+            itemIdsByName[item.details.itemName].insert(item.itemId); //don't count same item twice
+
+        for (const auto& [itemName, itemIds] : itemIdsByName)
+            if (itemIds.size() > 1) //see GdriveFileState::getPathStatusSub()
+                reportUnusableName(itemName, replaceCpy(_("The name %x is used by more than one item in the folder."), L"%x", fmtPath(itemName)), itemName); //throw X
+
         for (const GdriveItem& item : childItems)
         {
             const Zstring itemName = utfTo<Zstring>(item.details.itemName);
+
+            if (itemIdsByName[itemName].size() > 1)
+                continue; //already reported
+
+            if (contains(itemName, FILE_NAME_SEPARATOR) || itemName == Zstr(".") || itemName == Zstr(".."))
+            {
+                //"folder/file" (a single name!) must not exclude the unrelated item "file" in "folder" => use look-alike "division slash"
+                reportUnusableName(itemName, L"Item name is not supported as part of a file path.",
+                                   replaceCpy(itemName, FILE_NAME_SEPARATOR, Zstr("\u2215"))); //throw X
+                continue;
+            }
 
             switch (item.details.type)
             {
@@ -3187,7 +3244,7 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
             parentId = ps.existingItemId;
         });
 
-        worker_ = InterruptibleThread([gdrivePath, modTime, fileName, asyncStreamIn = asyncStreamOut_,
+        worker_ = InterruptibleThread([gdrivePath, modTime, fileName, asyncStreamIn = asyncStreamOut_, fileIdCreated = fileIdCreated_,
                                        pFilePrint = std::move(promFilePrint),
                                        parentId   = std::move(parentId),
                                        aai        = std::move(aai),
@@ -3208,6 +3265,7 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
                     gdriveUploadFile       (fileName, parentId,              modTime, tryReadBlock, aai.access);  //throw SysError, ThreadStopRequest
                 assert(asyncStreamIn->getTotalBytesRead() == asyncStreamIn->getTotalBytesWritten());
                 //already existing: creates duplicate
+                *fileIdCreated = fileIdNew; //[!] set *before* accessGlobalFileState() which may throw: see ~OutputStreamGdrive()
 
                 //buffer new file state ASAP (don't wait GDRIVE_SYNC_INTERVAL)
                 GdriveItem newFileItem
@@ -3220,8 +3278,8 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
                         .owner = FileOwner::me,
                     }
                 };
-                if (modTime) //else: whatever modTime Google Drive selects will be notified after GDRIVE_SYNC_INTERVAL
-                    newFileItem.details.modTime = *modTime;
+                newFileItem.details.modTime = modTime ? *modTime : std::time(nullptr); //whatever modTime Google Drive selects will be notified after GDRIVE_SYNC_INTERVAL
+                //[!] don't leave at 0: buffered modTime will be written by gdriveMoveAndRenameItem(), e.g. when renaming sync.ffs_db.ffs_tmp!
                 newFileItem.details.parentIds.push_back(parentId);
 
                 accessGlobalFileState(gdrivePath.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
@@ -3249,30 +3307,24 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
             asyncStreamOut_->setWriteError(std::make_exception_ptr(ThreadStopRequest()));
             worker_.join();
 
-            try //see removeFilePlain()
-            {
-                std::optional<std::string> itemId;
-                const GdrivePersistentSessions::AsyncAccessInfo aai = accessGlobalFileState(gdrivePath_.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
+            //delete by ID, *not* by path: the path may refer to a file that was created by someone else during our upload!
+            if (!fileIdCreated_->empty()) //upload is transactional: usually there is nothing to clean up
+                try
                 {
-                    const GdriveFileState::PathStatus ps = fileState.getPathStatus(gdrivePath_.itemPath, false /*followLeafShortcut*/); //throw SysError
-                    if (ps.relPath.empty())
-                        itemId = ps.existingItemId;
-                });
-                if (itemId)
-                {
-                    gdriveDeleteItem(*itemId, aai.access); //throw SysError
+                    const GdrivePersistentSessions::AsyncAccessInfo aai = accessGlobalFileState(gdrivePath_.gdriveLogin, [](GdriveFileStateAtLocation& fileState) {}); //throw SysError
+
+                    gdriveDeleteItem(*fileIdCreated_, aai.access); //throw SysError
 
                     //buffer new file state ASAP (don't wait GDRIVE_SYNC_INTERVAL)
                     accessGlobalFileState(gdrivePath_.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
                     {
-                        fileState.all().notifyItemDeleted(aai.stateDelta, *itemId);
+                        fileState.all().notifyItemDeleted(aai.stateDelta, *fileIdCreated_);
                     });
                 }
-            }
-            catch (const SysError& e)
-            {
-                logExtraError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(getGdriveDisplayPath(gdrivePath_))) + L"\n\n" + e.toString());
-            }
+                catch (const SysError& e)
+                {
+                    logExtraError(replaceCpy(_("Cannot delete file %x."), L"%x", fmtPath(getGdriveDisplayPath(gdrivePath_))) + L"\n\n" + e.toString());
+                }
         }
     }
 
@@ -3319,6 +3371,7 @@ private:
     const GdrivePath gdrivePath_;
     int64_t totalBytesReported_ = 0;
     std::shared_ptr<AsyncStreamBuffer> asyncStreamOut_ = std::make_shared<AsyncStreamBuffer>(GDRIVE_STREAM_BUFFER_SIZE);
+    const std::shared_ptr<std::string> fileIdCreated_ = std::make_shared<std::string>(); //written by worker thread => access only after worker_.join()! empty if no file was created
     InterruptibleThread worker_;
     std::future<AFS::FingerPrint> futFilePrint_;
 };
@@ -3869,7 +3922,8 @@ private:
         catch (const SysError& e) { throw FileError(replaceCpy(_("Unable to connect to %x."), L"%x", fmtPath(getDisplayPath(AfsPath()))), e.toString()); }
     }
 
-    bool hasNativeTransactionalCopy() const override { return true; }
+    bool hasNativeTransactionalCopy() const override { return false; }
+    //creating a new file is transactional, but overwriting is not: requires deletion of the old file first => .ffs_tmp file needed!
     //----------------------------------------------------------------------------------------------------------------
 
     int64_t getFreeDiskSpace(const AfsPath& folderPath) const override //throw FileError, returns < 0 if not available

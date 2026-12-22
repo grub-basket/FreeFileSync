@@ -128,6 +128,7 @@ private:
 }
 
 //--- afs/concrete.cpp: native paths, "remote:<local path>", "cloud:<local path>", and FTP in a FFS_BUILD_FTP=1 build ---
+#ifndef ZEN_TEST_OWN_CONCRETE_AFS //e.g. gdrive_test.cpp has its own
 #ifdef FFS_TEST_FTP
 #include <FreeFileSync/Source/afs/ftp.h>
 void fff::initAfs(const AfsConfig&) { ftpInit(); }
@@ -152,6 +153,7 @@ AbstractPath fff::createAbstractPath(const Zstring& phrase)
 #endif
     return createItemPathNative(phrase);
 }
+#endif
 
 //--- base/icon_loader.cpp: declarations come from macos_shim/icon_loader_stub.h ---
 #include "icon_loader_stub.h"

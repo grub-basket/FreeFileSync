@@ -27,4 +27,8 @@ Example:
 
 A folder path `remote:<local path>` or `cloud:<local path>` is handled by a stand-in for FTP/SFTP or Google Drive (see `macos_shim/stubs.cpp`): a different device type without permissions, whose files are stored in the local folder.
 
-Not covered: GUI, real FTP servers, SFTP, Google Drive, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
+Google Drive: `gdrive_test.cpp` runs the real `afs/gdrive.cpp` and the real engine against a fake Drive inside the process (no network, no account).
+Build it with `build_gdrive_test.sh <output dir>`, run it with `FFS_TEST_BASE=<test folder> run_gdrive_test.sh <output dir>/gdrive_test [test name ...]`.
+The fake follows Google's documentation. It can't show how the real service behaves.
+
+Not covered: GUI, real FTP servers, SFTP, the real Google Drive service, the real recycle bin (replaced by a folder), Linux-kernel-specific calls, and all Windows/macOS-specific code, which is not in the published source.
