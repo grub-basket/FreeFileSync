@@ -3221,8 +3221,8 @@ struct OutputStreamGdrive : public AFS::OutputStreamImpl
                         .owner = FileOwner::me,
                     }
                 };
-                if (modTime) //else: whatever modTime Google Drive selects will be notified after GDRIVE_SYNC_INTERVAL
-                    newFileItem.details.modTime = *modTime;
+                newFileItem.details.modTime = modTime ? *modTime : std::time(nullptr); //whatever modTime Google Drive selects will be notified after GDRIVE_SYNC_INTERVAL
+                //[!] don't leave at 0: buffered modTime will be written by gdriveMoveAndRenameItem(), e.g. when renaming sync.ffs_db.ffs_tmp!
                 newFileItem.details.parentIds.push_back(parentId);
 
                 accessGlobalFileState(gdrivePath.gdriveLogin, [&](GdriveFileStateAtLocation& fileState) //throw SysError
@@ -3865,7 +3865,8 @@ private:
         catch (const SysError& e) { throw FileError(replaceCpy(_("Unable to connect to %x."), L"%x", fmtPath(getDisplayPath(AfsPath()))), e.toString()); }
     }
 
-    bool hasNativeTransactionalCopy() const override { return true; }
+    bool hasNativeTransactionalCopy() const override { return false; }
+    //creating a new file is transactional, but overwriting is not: requires deletion of the old file first => .ffs_tmp file needed!
     //----------------------------------------------------------------------------------------------------------------
 
     int64_t getFreeDiskSpace(const AfsPath& folderPath) const override //throw FileError, returns < 0 if not available
