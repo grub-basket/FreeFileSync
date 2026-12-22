@@ -12,7 +12,7 @@ failed=0
 for t in "$@"; do
     log="$FFS_TEST_BASE/$t.log"
     "$here/run_sandboxed.sh" "$FFS_TEST_BASE" "$exe" "$t" > "$log" 2>&1 || failed=$((failed + 1))
-    grep -E "^(PASS|FAIL|EXCEPTION)" "$log" || echo "CRASH $t, see $log"
+    grep -E "^(PASS|FAIL|KNOWN|UNEXPECTED PASS|EXCEPTION)" "$log" || echo "CRASH $t, see $log"
 done
 echo "$failed failed"
 [ "$failed" -eq 0 ]
