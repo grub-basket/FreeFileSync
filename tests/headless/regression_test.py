@@ -587,6 +587,49 @@ def vanished_source_during_move_keeps_target_file():
             expect(s.read("R/new/a.txt") == "precious" and s.read("R/old/a.txt") is None, "the next sync should finish the move", r)
 
 
+def unsupported_move(name, *hooks, **opts):
+    """a.txt was moved on the left (FTP, SFTP, Google Drive), but the target doesn't support moving it"""
+    s = Scenario(name)
+    s.write("L/old/a.txt", "precious", now() - 5000); s.write("L/old/b.txt", "b", now() - 5000); s.write("L/new/c.txt", "c", now() - 5000)
+    s.run(left=f"remote:{s.L}", delete="permanent")
+    expect(s.read("R/old/a.txt") == "precious", "test setup: first sync failed")
+    os.rename(s.L / "old/a.txt", s.L / "new/a.txt")
+    (s.root / "unplugged").mkdir()
+    env = failing_system_call(s, """
+        static int myRename(const char* from, const char* to)
+        {
+            if (!strcmp(from, "%s")) { fprintf(stderr, "TEST move not supported\\n"); errno = EXDEV; return -1; }
+            return rename(from, to);
+        }
+        REPLACE(myRename, rename)""" % (s.R / "old/a.txt"))
+    r = s.run(*(h.format(L=s.L, aside=s.root / "unplugged") for h in hooks), env=env, left=f"remote:{s.L}", locks=0, delete="permanent", **opts)
+    expect(r.has("PLAN    move-right-to") and "TEST move not supported" in r.out, "test setup: the move should have been tried", r)
+    return s, r
+
+
+@test
+def vanished_remote_source_during_move_keeps_target_file():
+    """An empty remote folder is accepted as available, e.g. the disk behind an SFTP folder is not mounted: look for the source file itself."""
+    unplug = "hook=LOG Synchronizing::mv '{L}'/* '{aside}/'"
+    s, r = unsupported_move("source-remote-move", unplug)
+    expect("precious" in (s.read("R/old/a.txt"), s.read("R/new/a.txt")), "the target file was deleted although the source is gone", r)
+    expect("errors=1 " in r.out, "exactly one error should be reported", r)
+    for d in ("old", "new"):
+        os.rename(s.root / "unplugged" / d, s.L / d)
+    r = s.run(left=f"remote:{s.L}", delete="permanent")
+    expect(s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "the next sync should finish the move", r)
+
+    s, r = unsupported_move("source-remote-move-back", unplug, "hook=^ERROR::mv '{aside}'/* '{L}/'", onerror="retry:1")
+    expect("errors=0" in r.out and s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "the retry should have finished the move", r)
+
+
+@test
+def unsupported_move_with_existing_source_is_copy_and_delete():
+    s, r = unsupported_move("source-remote-move-ok")
+    expect("errors=0" in r.out and s.tree("R") == s.tree("L") and s.read("R/new/a.txt") == "precious", "copy + delete should have replaced the move", r)
+    expect("items=2/2 bytes=8/8" in r.out, "wrong statistics", r)
+
+
 @test
 def unreadable_source_keeps_directly_overwritten_file():
     """Without temporary file the old version is deleted first: only after the source could really be read, not just found."""
@@ -1135,6 +1178,24 @@ def source_survives_next_sync(s, r1, name="x.bin", **opts):
     expect((s.R / name).exists(), "the file was not copied again", r2)
 
 
+def source_fails_after_deletion(s, path="L/x.bin"):
+    """environment: the first block is read twice: 1. as a check before the old target is deleted 2. for the copy => the second read fails, just once"""
+    return failing_system_call(s, """
+        static int firstBlocks = 0;
+        static ssize_t myRead(int fd, void* buf, size_t len)
+        {
+            char path[PATH_MAX] = "";
+            if (fcntl(fd, F_GETPATH, path) == 0 && !strcmp(path, "%s") && lseek(fd, 0, SEEK_CUR) == 0 && ++firstBlocks == 2)
+            {
+                fprintf(stderr, "TEST read failed\\n");
+                errno = EIO;
+                return -1;
+            }
+            return read(fd, buf, len);
+        }
+        REPLACE(myRead, read)""" % os.path.realpath(s.root / path))
+
+
 @test
 def db2_cancelled_direct_copy():
     s = Scenario("db2-cancel")
@@ -1149,8 +1210,7 @@ def db2_failed_direct_copy():
     """The source can't be read for a moment (locked, network drop)."""
     s = Scenario("db2-fail")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run("act=dir:r:x.bin", env=source_fails_after_deletion(s), failsafe=0, delete="permanent")
     source_survives_next_sync(s, r)
 
 
@@ -1158,8 +1218,7 @@ def db2_failed_direct_copy():
 def db2_failed_direct_copy_versioning():
     s = Scenario("db2-fail-versioning")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="versioning", versdir=s.root / "V")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run("act=dir:r:x.bin", env=source_fails_after_deletion(s), failsafe=0, delete="versioning", versdir=s.root / "V")
     source_survives_next_sync(s, r)
 
 
@@ -1216,8 +1275,7 @@ def db2_failed_direct_copy_to_the_left():
     s.write("R/x.bin", "good old version", t); s.write("R/other.txt", "o", t)
     s.run()
     s.write("L/x.bin", "unwanted change", t + 1000)
-    r = s.run("act=dir:l:x.bin", f"hook=PHASE 3::chmod 000 '{s.R}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.R / "x.bin", 0o644)
+    r = s.run("act=dir:l:x.bin", env=source_fails_after_deletion(s, "R/x.bin"), failsafe=0, delete="permanent")
     expect(not (s.L / "x.bin").exists(), "test setup: the overwrite should have failed after the target was deleted", r)
     r2 = s.run(delete="permanent")
     expect(s.read("L/x.bin") == s.read("R/x.bin") == "good old version", "the failed overwrite was taken for a deletion by the user\n" + r.out, r2)
@@ -1295,8 +1353,7 @@ def db2_control_ordinary_update_is_a_conflict_afterwards():
     s.write("L/x.bin", "v1", now() - 5000)
     s.run()
     s.write("L/x.bin", "v2!", now() - 1000)
-    r = s.run(f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run(env=source_fails_after_deletion(s), failsafe=0, delete="permanent")
     expect(not (s.R / "x.bin").exists(), "test setup", r)
     r = s.run(delete="permanent")
     expect(s.read("L/x.bin") == "v2!", "source lost", r)
@@ -1307,12 +1364,145 @@ def db2_control_retry_after_deletion_ends_in_sync():
     """The second attempt succeeds: the database must know the item afterwards (a deletion on the right is then propagated)."""
     s = Scenario("db2-retry")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", f"hook=^ERROR::chmod 644 '{s.L}/x.bin'",
+    r = s.run("act=dir:r:x.bin", f"hook=^ERROR::test ! -e '{s.R}/x.bin' && echo target is gone", env=source_fails_after_deletion(s),
               failsafe=0, delete="permanent", onerror="retry:2")
-    expect(s.read("R/x.bin") == "good old version", "retry failed", r)
+    expect(r.has("-> target is gone"), "test setup: the first attempt should have failed after the target was deleted", r)
+    expect(s.read("R/x.bin") == "good old version" and "errors=0" in r.out, "retry failed", r)
     s.remove("R/x.bin")
     r = s.run(delete="permanent")
     expect(not (s.L / "x.bin").exists(), "a real deletion is not propagated any more", r)
+
+
+# ------------------------------------------------ database-2b: ...and the database can't be updated on both sides either ------------------------------------------------
+DB = ".sync.ffs_db"
+
+
+def add_second_pair(s):
+    """the source folder is also in sync with another folder => its database has two sessions"""
+    (s.root / "R2").mkdir()
+    r = s.run(right=s.root / "R2")
+    expect((s.root / "R2/x.bin").exists() and "errors=0" in r.out, "test setup: sync of second pair failed", r)
+
+
+def second_pair_still_knows_last_state(s):
+    s.remove("R2/other.txt")
+    r = s.run(right=s.root / "R2", delete="permanent")
+    expect(not (s.L / "other.txt").exists(), "the session of the other folder pair is lost: deletion was not propagated", r)
+
+
+def broken_target_database(name, hook, repair, right="", second_pair=False, before=None, **opts):
+    """the target's database fails from the moment the overwrite has failed until the sync is over"""
+    s = Scenario(name)
+    reverted_change(s)
+    if second_pair:
+        add_second_pair(s)
+    db = s.R / DB
+    if before:
+        before(db)
+    r = s.run("act=dir:r:x.bin", f"hook=^ERROR::{hook.format(R=s.R, db=db, root=s.root)}", env=source_fails_after_deletion(s),
+              right=f"{right}{s.R}", **{"delete": "permanent", **opts})
+    repair(s, db)
+    expect(not [p for p in (*s.L.iterdir(), *s.R.iterdir()) if "ffs_tmp" in p.name], "temporary file left behind", r)
+    source_survives_next_sync(s, r)
+    if second_pair:
+        second_pair_still_knows_last_state(s)
+    return r
+
+
+def unlock(s, db):
+    subprocess.run(["chflags", "nouchg", db], check=True)
+
+
+@test
+def db2_target_database_fails_to_load():
+    for opts in (dict(failsafe=0), dict(right="cloud:"), dict(failsafe=0, second_pair=True), dict(right="cloud:", second_pair=True), dict(failsafe=0, onerror="cancel")):
+        r = broken_target_database("db2-load", "chmod 000 '{db}'", lambda s, db: os.chmod(db, 0o644), **opts)
+        expect(r.rc == (2 if "onerror" in opts else 1), "test setup: unexpected result", r)
+
+
+@test
+def db2_target_database_never_loaded():
+    """The database can't be read during comparison either: the session is not known, but the source's database has only one."""
+    broken_target_database("db2-never", "true", lambda s, db: os.chmod(db, 0o644), before=lambda db: os.chmod(db, 0), failsafe=0)
+
+
+@test
+def db2_target_database_fails_to_save():
+    for opts in (dict(), dict(second_pair=True), dict(onerror="cancel")):
+        broken_target_database("db2-save", "chflags uchg '{db}'", unlock, right="cloud:", **opts)
+
+
+@test
+def db2_target_database_temporary_file_fails():
+    """Both databases are written as temporary files first. See db2_failed_rename_after_deletion for the way the overwrite fails."""
+    s = Scenario("db2-save-temp")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod +a 'everyone deny delete,file_inherit' '{s.R}'",
+              f"hook=^ERROR::chmod -N '{s.R}' '{s.R}'/*; chmod +a 'everyone deny add_file' '{s.R}'", delete="permanent")
+    subprocess.run(["chmod", "-N", s.R], check=True)
+    source_survives_next_sync(s, r)
+
+
+@test
+def db2_target_database_missing_for_a_moment():
+    """The target is not mounted any more, but its empty mount point is there: no database file, no error. Then the volume comes back."""
+    def remount(s, db):
+        s.remove(f"R/{DB}")
+        os.rename(s.root / "aside.db", db)
+    broken_target_database("db2-missing", "mv '{db}' '{root}/aside.db'", remount, failsafe=0)
+
+
+def deletion_reports_error(s, path, failed_checks):
+    """environment: the item is deleted, but the reply is lost, and so are the next replies to 'does it still exist?'"""
+    return failing_system_call(s, """
+        #include <sys/stat.h>
+        static int failedChecks = 0;
+        static int myUnlink(const char* path)
+        {
+            const int rc = unlink(path);
+            if (!strcmp(path, "%(path)s") && rc == 0)
+            {
+                failedChecks = %(count)d;
+                fprintf(stderr, "TEST deleted with error\\n");
+                errno = EIO;
+                return -1;
+            }
+            return rc;
+        }
+        static int myLstat(const char* path, struct stat* info)
+        {
+            if (!strcmp(path, "%(path)s") && failedChecks > 0) { --failedChecks; errno = EIO; return -1; }
+            return lstat(path, info);
+        }
+        REPLACE(myUnlink, unlink)
+        REPLACE(myLstat, lstat)""" % dict(path=s.root / path, count=failed_checks))
+
+
+@test
+def db2_deletion_that_works_but_reports_an_error():
+    for failed_checks in (1, 1000):  # the check after the error: 1. finds out that the item is gone 2. fails, too
+        s = Scenario("db2-lost-reply")
+        reverted_change(s)
+        r = s.run("act=dir:r:x.bin", env=deletion_reports_error(s, "R/x.bin", failed_checks), failsafe=0, delete="permanent")
+        expect("TEST deleted with error" in r.out and "errors=1 " in r.out, "test setup", r)
+        source_survives_next_sync(s, r)
+
+        s = changed_link("db2-lost-reply-link")
+        r = s.run("act=dir:r:ln", env=deletion_reports_error(s, "R/ln", failed_checks), failsafe=0, symlinks="link", delete="permanent")
+        expect("TEST deleted with error" in r.out and "errors=1 " in r.out, "test setup", r)
+        link_survives_next_sync(s, r)
+
+
+@test
+def db2_control_failed_deletion_keeps_database_entry():
+    """The old target is still there: nothing was lost, so the last synchronous state stays known."""
+    s = Scenario("db2-not-deleted")
+    reverted_change(s)
+    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chflags uchg '{s.R}/x.bin'", failsafe=0, delete="permanent")
+    unlock(s, s.R / "x.bin")
+    expect("errors=1 " in r.out and s.read("R/x.bin") == "unwanted change", "test setup: the deletion should have failed", r)
+    r = s.run(plan=1)
+    expect(r.has("PLAN    overwrite-left"), "the change on the right is not recognized any more", r)
 
 
 # ------------------------------------------------ database-3: names that differ in case only ------------------------------------------------

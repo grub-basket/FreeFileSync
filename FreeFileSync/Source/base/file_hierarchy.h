@@ -5,6 +5,7 @@
 // *****************************************************************************
 #pragma once
 
+#include <set>
 #include <string>
 #include <unordered_map>
 #include "structures.h"
@@ -302,6 +303,10 @@ public:
     unsigned int getFileTimeTolerance() const { return fileTimeTolerance_; }
     const std::vector<unsigned int>& getIgnoredTimeShift() const { return ignoreTimeShiftMinutes_; }
 
+    //sync database: IDs of all sessions known to be shared by the left and right file; empty if there is none; std::nullopt: not known
+    const std::optional<std::set<std::string>>& getDbSessionIds() const { return dbSessionIds_; }
+    void setDbSessionIds(const std::set<std::string>& sessionIds) { dbSessionIds_ = sessionIds; }
+
     void flip() override;
 
 private:
@@ -318,6 +323,8 @@ private:
 
     AbstractPath folderPathLeft_;
     AbstractPath folderPathRight_;
+
+    std::optional<std::set<std::string>> dbSessionIds_; //remains valid after flip()
 };
 
 
