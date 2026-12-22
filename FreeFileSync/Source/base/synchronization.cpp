@@ -657,8 +657,11 @@ void flushFileBuffers(const Zstring& nativeFilePath) //throw FileError
 }
 
 
-void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/) //throw FileError, X
+DEFINE_NEW_FILE_ERROR(ErrorDifferentContent)
+
+void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/) //throw FileError, ErrorDifferentContent, X
 {
+    bool sameContent = false;
     try
     {
         //do like "copy /v": 1. flush target file buffers, 2. read again as usual (using OS buffers)
@@ -667,15 +670,17 @@ void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath,
             !targetPathNative.empty())
             flushFileBuffers(targetPathNative); //throw FileError
 
-        if (!filesHaveSameContent(sourcePath, targetPath, notifyUnbufferedIO)) //throw FileError, X
-            throw FileError(replaceCpy(replaceCpy(_("%x and %y have different content."),
-                                                  L"%x", L'\n' + fmtPath(AFS::getDisplayPath(sourcePath))),
-                                       L"%y", L'\n' + fmtPath(AFS::getDisplayPath(targetPath))));
+        sameContent = filesHaveSameContent(sourcePath, targetPath, notifyUnbufferedIO); //throw FileError, X
     }
     catch (const FileError& e) //add some context to error message
     {
         throw FileError(_("Data verification error:"), e.toString());
     }
+
+    if (!sameContent)
+        throw ErrorDifferentContent(_("Data verification error:"), replaceCpy(replaceCpy(_("%x and %y have different content."),
+                                                                              L"%x", L'\n' + fmtPath(AFS::getDisplayPath(sourcePath))),
+                                                                              L"%y", L'\n' + fmtPath(AFS::getDisplayPath(targetPath))));
 }
 
 //#################################################################################################################
@@ -746,11 +751,12 @@ AFS::FileCopyResult copyFileTransactional(const AbstractPath& sourcePath, const 
                                           bool transactionalCopy,
                                           const std::function<void()>& onDeleteTargetFile /*throw X*/,
                                           const IoCallback& notifyUnbufferedIO /*throw X*/,
+                                          const std::function<void(const AbstractPath& filePath)>& onVerifyFile /*throw X*/, //optional
                                           std::mutex& singleThread)
 {
     return parallelScope([=]
     {
-        return AFS::copyFileTransactional(sourcePath, sourceAttr, targetPath, copyFilePermissions, transactionalCopy, onDeleteTargetFile, notifyUnbufferedIO); //throw FileError, ErrorFileLocked, X
+        return AFS::copyFileTransactional(sourcePath, sourceAttr, targetPath, copyFilePermissions, transactionalCopy, onDeleteTargetFile, notifyUnbufferedIO, onVerifyFile); //throw FileError, ErrorFileLocked, X
     }, singleThread);
 }
 
@@ -776,8 +782,8 @@ void revisionFolder(FileVersioner& versioner,
 { parallelScope([=, &versioner] { versioner.revisionFolder(folderPath, relativePath, onBeforeFileMove, onBeforeFolderMove, notifyUnbufferedIO); /*throw FileError, X*/ }, singleThread); }
 
 inline
-void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/, std::mutex& singleThread) //throw FileError, X
-{ parallelScope([=] { ::verifyFiles(sourcePath, targetPath, notifyUnbufferedIO); /*throw FileError, X*/ }, singleThread); }
+void verifyFiles(const AbstractPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/, std::mutex& singleThread) //throw FileError, ErrorDifferentContent, X
+{ parallelScope([=] { ::verifyFiles(sourcePath, targetPath, notifyUnbufferedIO); /*throw FileError, ErrorDifferentContent, X*/ }, singleThread); }
 
 }
 
@@ -801,6 +807,8 @@ public:
     void removeFileWithCallback(const FileDescriptor& fileDescr, const Zstring& relPath, bool beforeOverwrite, AsyncItemStatReporter& statReporter, std::mutex& singleThread); //throw FileError, ThreadStopRequest
     void removeLinkWithCallback(const AbstractPath& linkPath,    const Zstring& relPath, bool beforeOverwrite, AsyncItemStatReporter& statReporter, std::mutex& singleThread);  //
     void removeDirWithCallback (const AbstractPath& dirPath,     const Zstring& relPath, AsyncItemStatReporter& statReporter, std::mutex& singleThread);                        //
+
+    DeletionVariant getVariant() const { return deletionVariant_; }
 
 private:
     DeletionHandler           (const DeletionHandler&) = delete;
@@ -1273,6 +1281,7 @@ private:
     AFS::FileCopyResult copyFileWithCallback(const FileDescriptor& sourceDescr,
                                              const AbstractPath& targetPath,
                                              const std::function<void()>& onDeleteTargetFile /*throw X*/, //optional!
+                                             bool keepUnverifiedTarget, //non-transactional copy only: keep target file if verification can't be completed (cancel, read error)
                                              AsyncItemStatReporter& statReporter, //ThreadStopRequest
                                              const std::wstring& statusMsg); //throw FileError, ThreadStopRequest, X
 
@@ -1789,6 +1798,7 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
                                                                         targetPath,
                                                                         nullptr, //onDeleteTargetFile: nothing to delete
                                                                         //if existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
+                                                                        false /*keepUnverifiedTarget*/, //nothing lost: allow for retry
                                                                         statReporter,
                                                                         statusMsg); //throw FileError, ThreadStopRequest
                 statReporter.reportDelta(1, 0);
@@ -1919,6 +1929,8 @@ void FolderPairSyncer::synchronizeFileInt(FilePair& file, SyncOperation syncOp) 
             const AFS::FileCopyResult result = copyFileWithCallback({file.getAbstractPath<sideSrc>(), file.getAttributes<sideSrc>()},
                                                                     targetPathResolvedNew,
                                                                     onDeleteTargetFile,
+                                                                    //old version might be gone for good => keep the new one; versioning OTOH: must *not* replace archived old version during retry!
+                                                                    delHandlerTrg.getVariant() != DeletionVariant::versioning /*keepUnverifiedTarget*/,
                                                                     statReporter,
                                                                     statusMsg); //throw FileError, ThreadStopRequest
             statReporter.reportDelta(1, 0);
@@ -2270,6 +2282,7 @@ void FolderPairSyncer::synchronizeFolderInt(FolderPair& folder, SyncOperation sy
 AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor& sourceDescr,
                                                            const AbstractPath& targetPath,
                                                            const std::function<void()>& onDeleteTargetFile /*throw X*/,
+                                                           bool keepUnverifiedTarget,
                                                            AsyncItemStatReporter& statReporter /*throw ThreadStopRequest*/,
                                                            const std::wstring& statusMsg) //throw FileError, ThreadStopRequest, X
 {
@@ -2279,6 +2292,32 @@ AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor&
     auto copyOperation = [&](const AbstractPath& sourcePathTmp)
     {
         PercentStatReporter percentReporter(statusMsg, sourceDescr.attr.fileSize, statReporter);
+
+        auto onVerifyFile = [&](const AbstractPath& filePath) //throw FileError, ErrorDifferentContent, ThreadStopRequest; filePath: temporary file for transactional copy, otherwise targetPath
+        {
+            std::lock_guard dummy(singleThread_); //running *outside* singleThread_ lock!
+
+            bool removeFile = filePath == targetPath && !keepUnverifiedTarget; //temporary file is cleaned up by copyFileTransactional()
+
+            ZEN_ON_SCOPE_FAIL(if (removeFile)
+                              try { parallel::removeFilePlain(filePath, singleThread_); /*throw FileError*/ }
+                                  catch (const FileError& e) { statReporter.logMessage(e.toString(), PhaseCallback::MsgType::error); /*throw ThreadStopRequest*/ });
+
+            reportItemInfo(txtVerifyingFile_, targetPath); //throw ThreadStopRequest
+
+            //callback runs *outside* singleThread_ lock! => fine
+            auto verifyCallback = [&](int64_t bytesDelta) { interruptionPoint(); }; //throw ThreadStopRequest
+
+            try
+            {
+                parallel::verifyFiles(sourcePathTmp, filePath, verifyCallback, singleThread_); //throw FileError, ErrorDifferentContent, ThreadStopRequest
+            }
+            catch (const ErrorDifferentContent&)
+            {
+                removeFile = filePath == targetPath; //never keep a corrupt file: might be considered "equal" by next comparison!
+                throw;
+            }
+        };
 
         //already existing + no onDeleteTargetFile: undefined behavior! (e.g. fail/overwrite/auto-rename)
         const AFS::FileCopyResult result = parallel::copyFileTransactional(sourcePathTmp, sourceAttr, //throw FileError, ErrorFileLocked, ThreadStopRequest, X
@@ -2297,24 +2336,8 @@ AFS::FileCopyResult FolderPairSyncer::copyFileWithCallback(const FileDescriptor&
             percentReporter.updateDeltaAndStatus(bytesDelta); //throw ThreadStopRequest
             interruptionPoint(); //throw ThreadStopRequest => not reliably covered by PercentStatReporter::updateDeltaAndStatus()!
         },
+                                                                           verifyCopiedFiles_ ? std::function<void(const AbstractPath& filePath)>(onVerifyFile) : nullptr,
                                                                            singleThread_);
-
-        //#################### Verification #############################
-        if (verifyCopiedFiles_)
-        {
-            reportItemInfo(txtVerifyingFile_, targetPath); //throw ThreadStopRequest
-
-            //delete target if verification fails
-            ZEN_ON_SCOPE_FAIL(try { parallel::removeFilePlain(targetPath, singleThread_); }
-                                  catch (const FileError& e) { statReporter.logMessage(e.toString(), PhaseCallback::MsgType::error); /*throw ThreadStopRequest*/ });
-
-            //callback runs *outside* singleThread_ lock! => fine
-            auto verifyCallback = [&](int64_t bytesDelta) { interruptionPoint(); }; //throw ThreadStopRequest
-
-            parallel::verifyFiles(sourcePathTmp, targetPath, verifyCallback, singleThread_); //throw FileError, ThreadStopRequest
-        }
-        //#################### /Verification #############################
-
         return result;
     };
 

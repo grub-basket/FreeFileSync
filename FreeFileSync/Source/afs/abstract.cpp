@@ -166,7 +166,8 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
                                                bool copyFilePermissions,
                                                bool transactionalCopy,
                                                const std::function<void()>& onDeleteTargetFile,
-                                               const IoCallback& notifyUnbufferedIO /*throw X*/)
+                                               const IoCallback& notifyUnbufferedIO /*throw X*/,
+                                               const std::function<void(const AbstractPath& filePath)>& onVerifyFile /*throw X*/)
 {
     auto copyFilePlain = [&](const AbstractPath& targetPathTmp)
     {
@@ -212,6 +213,9 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
         ZEN_ON_SCOPE_FAIL( try { removeFilePlain(targetPathTmp); }
                                catch (const FileError& e) { logExtraError(e.toString()); });
 
+        if (onVerifyFile) //*before* deleting the target: don't lose the old version if verification fails or is cancelled
+            onVerifyFile(targetPathTmp); //throw X
+
         //have target file deleted (after read access on source and target has been confirmed) => allow for almost transactional overwrite
         if (onDeleteTargetFile)
             onDeleteTargetFile(); //throw X
@@ -237,7 +241,12 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
         if (onDeleteTargetFile)
             onDeleteTargetFile();
 
-        return copyFilePlain(targetPath); //throw FileError, ErrorFileLocked
+        const FileCopyResult result = copyFilePlain(targetPath); //throw FileError, ErrorFileLocked
+
+        if (onVerifyFile)
+            onVerifyFile(targetPath); //throw X
+
+        return result;
     }
 }
 

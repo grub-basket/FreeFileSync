@@ -140,7 +140,7 @@ def read_error_keeps_db_entry_with_pipe_in_name():
 def cancel_during_verify_keeps_a_copy():
     """Stopping while a copied file is verified must leave the old or the new version, not nothing."""
     s = Scenario("verify-cancel")
-    s.write_big("L/big.bin", 1000, now()); s.write("R/big.bin", b"old", now() - 5000)
+    s.write_big("L/big.bin", 200, now()); s.write("R/big.bin", b"old", now() - 5000)
     r = s.run("cancel=LOG Verifying", verify=1, **MIRROR)
     expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
     expect((s.R / "big.bin").exists(), "neither the old nor the new version is left", r)
@@ -149,9 +149,75 @@ def cancel_during_verify_keeps_a_copy():
 @test
 def source_changed_during_verify_keeps_a_copy():
     s = Scenario("verify-changed")
-    src = s.write_big("L/log.txt", 500, now()); s.write("R/log.txt", b"old", now() - 5000)
+    src = s.write_big("L/log.txt", 100, now()); s.write("R/log.txt", b"old", now() - 5000)
     r = s.run(f"hook=LOG Verifying::printf more >> '{src}'", verify=1, **MIRROR)
     expect((s.R / "log.txt").exists(), "neither the old nor the new version is left", r)
+
+
+@test
+def failed_verify_keeps_old_version():
+    """The old version may only be removed after the new one was verified; nothing else may be left behind."""
+    for how in ("cancel", "changed"):
+        for src, trg, delete in (("L", "R", "permanent"), ("R", "L", "permanent"), ("L", "R", "versioning"), ("L", "R", "recycler")):
+            s = Scenario("verify-old")
+            f = s.write_big(f"{src}/log.txt", 100, now()); s.write(f"{trg}/log.txt", b"old", now() - 5000)
+            r = s.run("cancel=LOG Verifying" if how == "cancel" else f"hook=LOG Verifying::printf more >> '{f}'", verify=1,
+                      variant="mirror" if src == "L" else "twoway",  # twoway without database: newer file wins
+                      delete=delete, versdir=s.root / "V", versstyle="file")
+            expect("Verifying" in r.out, "test setup: nothing was verified", r)
+            expect((s.root / trg / "log.txt").read_bytes() == b"old", f"the old version is gone ({how}, {src} -> {trg}, {delete})", r)
+            expect(not list(s.trash.iterdir()), "the old version was moved to the recycle bin without need", r)
+            expect(not [n for n in s.tree(trg) if "ffs_tmp" in n], "temporary file left behind", r)
+            expect(not (s.root / "V").exists() or not list((s.root / "V").rglob("*.txt*")), "the old version was archived without need", r)
+
+
+@test
+def verify_works_after_retry():
+    for opts in (dict(), dict(failsafe=0)):
+        for old in ("old", None):
+            s = Scenario("verify-retry")
+            f = s.write_big("L/log.txt", 100, now())
+            if old:
+                s.write("R/log.txt", old, now() - 5000)
+            r = s.run(f"hook=LOG Verifying::printf more >> '{f}'", "onerror=retry:2", verify=1, **MIRROR, **opts)
+            expect("ERROR" in r.out, "test setup: the first verification should have failed", r)
+            expect((s.R / "log.txt").exists() and (s.R / "log.txt").read_bytes() == f.read_bytes(), "the retry did not copy the file", r)
+            expect(not [n for n in s.tree("R") if "ffs_tmp" in n], "temporary file left behind", r)
+
+
+@test
+def cancelled_verify_without_failsafe_copy_keeps_a_copy():
+    """Without temporary file the old version is deleted first, so an unverified new version must be kept, but never a wrong one."""
+    for opts in (dict(failsafe=0), dict(right="cloud:")):
+        s = Scenario("verify-direct")
+        if "right" in opts:
+            opts["right"] += str(s.R)
+        s.write_big("L/big.bin", 100, now()); s.write("R/big.bin", b"old", now() - 5000)
+        r = s.run("cancel=LOG Verifying", verify=1, **opts, **MIRROR)
+        expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
+        expect((s.R / "big.bin").exists(), "neither the old nor the new version is left", r)
+        expect((s.R / "big.bin").read_bytes() == (s.L / "big.bin").read_bytes(), "the new version is incomplete", r)
+
+
+@test
+def source_error_during_verify_without_failsafe_copy():
+    """Read error on source: keep the only copy. With versioning a retry must not replace the archived old version."""
+    def move_away(s, f):  # as soon as copying has started: the open file is still read to the end, but can't be opened again
+        return f"hook=LOG Updating::until find '{s.R}' -name a.bin -size +100k | grep -q .; do :; done; mv '{f}' '{s.root}/gone'"
+
+    s = Scenario("verify-direct-err")
+    f = s.write_big("L/a.bin", 100, now()); s.write("R/a.bin", b"old", now() - 5000)
+    hook = move_away(s, f)
+    r = s.run(hook, verify=1, failsafe=0, **MIRROR)
+    expect("Verifying" in r.out and "errors=1" in r.out, "test setup: only the verification should have failed", r)
+    expect((s.R / "a.bin").exists() and (s.R / "a.bin").stat().st_size == (s.root / "gone").stat().st_size, "the only copy was deleted", r)
+
+    s = Scenario("verify-direct-vers")
+    f = s.write_big("L/a.bin", 100, now()); s.write("R/a.bin", b"old", now() - 5000)
+    r = s.run(move_away(s, f), f"hook=ERROR::mv '{s.root}/gone' '{f}'", "onerror=retry:1", verify=1, failsafe=0, variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+    expect("Verifying" in r.out and "ERROR" in r.out, "test setup: the first verification should have failed", r)
+    expect((s.root / "V/a.bin").read_bytes() == b"old", "the archived old version was replaced", r)
+    expect((s.R / "a.bin").exists(), "the retry did not copy the file", r)
 
 
 @test
