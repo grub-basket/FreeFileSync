@@ -168,6 +168,34 @@ def copy_to_symlink_failure_is_reported():
     expect("EXCEPTION" not in r.out and "errors=1" in r.out, "the failure was not reported as an error", r)
 
 
+@test
+def copy_to_symlink_failure_keeps_existing_target():
+    """'Copy to' with overwrite must not delete the existing target if the symlink can't be created."""
+    s = Scenario("copyto-link-keep")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"hook=LOG Creating symbolic link::mv '{s.L}/link' '{s.root}/link-aside'",
+              f"act=copyto:L:link:1:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("HOOK" in r.out, "test setup: hook did not run", r)
+    expect(s.tree("T") == {"link": "earlier copy"}, "the existing target was deleted, or something was left behind", r)
+
+
+@test
+def copy_to_symlink_overwrites_existing_target():
+    s = Scenario("copyto-link-over")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"act=copyto:L:link:1:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("errors=0" in r.out and os.listdir(s.root / "T") == ["link"], "copy failed, or a temporary item was left behind", r)
+    expect((s.root / "T/link").is_symlink() and os.readlink(s.root / "T/link") == "a.txt", "the target was not replaced", r)
+
+
+@test
+def copy_to_symlink_without_overwrite_keeps_existing_target():
+    s = Scenario("copyto-link-noover")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"act=copyto:L:link:0:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect(s.tree("T") == {"link": "earlier copy"} and "errors=1" in r.out, "the existing target should stay, with an error", r)
+
+
 # ------------------------------------------------ comparison.cpp ------------------------------------------------
 @test
 def read_error_protects_item_with_other_case():

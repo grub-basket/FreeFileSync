@@ -1335,9 +1335,25 @@ void copyToAlternateFolderFrom(const std::vector<const FileSystemObject*>& rowsT
 
                 copyItem(targetPath, [&](const std::function<void()>& deleteTargetItem) //throw FileError
                 {
-                    if (deleteTargetItem)
+                    const std::optional<AbstractPath> targetParentPath = AFS::getParentPath(targetPath);
+
+                    if (overwriteIfExists && deleteTargetItem && targetParentPath)
+                    {
+                        //like copyFileTransactional(): don't delete existing target before the new symlink was created, e.g. not supported by target device
+                        const uint32_t shortGuid = getCrc32(generateGUID());
+                        const AbstractPath targetPathTmp = AFS::appendRelPath(*targetParentPath, Zstr("FFS-") + //don't derive from item name: avoid file name length limitations
+                                                                              printNumber<Zstring>(Zstr("%08x"), static_cast<unsigned int>(shortGuid)) + AFS::TEMP_FILE_ENDING);
+
+                        AFS::copySymlink(sourcePath, targetPathTmp, false /*copyFilePermissions*/); //throw FileError
+
+                        ZEN_ON_SCOPE_FAIL(try { AFS::removeSymlinkPlain(targetPathTmp); }
+                                              catch (const FileError& e) { logExtraError(e.toString()); });
+
                         deleteTargetItem(); //throw FileError
-                    AFS::copySymlink(sourcePath, targetPath, false /*copyFilePermissions*/); //throw FileError
+                        AFS::moveAndRenameItem(targetPathTmp, targetPath); //throw FileError, (ErrorMoveUnsupported)
+                    }
+                    else //already existing: fail
+                        AFS::copySymlink(sourcePath, targetPath, false /*copyFilePermissions*/); //throw FileError
                 });
                 statReporter.reportDelta(1, 0);
             });
