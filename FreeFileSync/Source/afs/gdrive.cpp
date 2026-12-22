@@ -3039,9 +3039,38 @@ private:
     {
         const std::vector<GdriveItem>& childItems = GetDirDetails({gdriveLogin_, folderPath})().childItems; //throw FileError
 
+        //Google Drive allows item names that can't be mapped to a unique file path => report + skip: never access (or even delete) the wrong item!
+        auto reportUnusableName = [&](const Zstring& itemName, const std::wstring& errorMsg, const Zstring& itemNameExclude /*will be excluded on both sides*/) //throw X
+        {
+            tryReportingItemError([&] //throw X
+            {
+                throw FileError(replaceCpy(_("Cannot read file attributes of %x."), L"%x",
+                                           fmtPath(getGdriveDisplayPath({gdriveLogin_, AfsPath(appendPath(folderPath.value, itemName))}))), errorMsg);
+            }, cb, itemNameExclude);
+        };
+
+        std::map<Zstring, std::set<std::string /*itemId*/>, LessNativePath> itemIdsByName; //files, folders, and shortcuts share the same namespace
+        for (const GdriveItem& item : childItems)
+            itemIdsByName[item.details.itemName].insert(item.itemId); //don't count same item twice
+
+        for (const auto& [itemName, itemIds] : itemIdsByName)
+            if (itemIds.size() > 1) //see GdriveFileState::getPathStatusSub()
+                reportUnusableName(itemName, replaceCpy(_("The name %x is used by more than one item in the folder."), L"%x", fmtPath(itemName)), itemName); //throw X
+
         for (const GdriveItem& item : childItems)
         {
             const Zstring itemName = utfTo<Zstring>(item.details.itemName);
+
+            if (itemIdsByName[itemName].size() > 1)
+                continue; //already reported
+
+            if (contains(itemName, FILE_NAME_SEPARATOR) || itemName == Zstr(".") || itemName == Zstr(".."))
+            {
+                //"folder/file" (a single name!) must not exclude the unrelated item "file" in "folder" => use look-alike "division slash"
+                reportUnusableName(itemName, L"Item name is not supported as part of a file path.",
+                                   replaceCpy(itemName, FILE_NAME_SEPARATOR, Zstr("\u2215"))); //throw X
+                continue;
+            }
 
             switch (item.details.type)
             {
