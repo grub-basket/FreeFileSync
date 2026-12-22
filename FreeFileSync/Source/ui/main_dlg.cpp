@@ -1162,15 +1162,17 @@ MainDialog::MainDialog(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& c
 MainDialog::~MainDialog()
 {
     std::wstring errorMsg;
+    bool lastSessionSaved = false;
     try //LastRun.ffs_gui
     {
         writeConfig(getConfig(), lastRunConfigPath_); //throw FileError
+        lastSessionSaved = true;
     }
     catch (const FileError& e) { errorMsg += e.toString() + L"\n\n"; }
 
     try //GlobalSettings.xml
     {
-        writeConfig(getGlobalCfgBeforeExit(), globalCfgFilePath_); //throw FileError
+        writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); //throw FileError
     }
     catch (const FileError& e) { errorMsg += e.toString() + L"\n\n"; }
 
@@ -1190,10 +1192,11 @@ MainDialog::~MainDialog()
 
 void MainDialog::onBeforeSystemShutdown()
 {
-    try { writeConfig(getConfig(), lastRunConfigPath_); }
+    bool lastSessionSaved = false;
+    try { writeConfig(getConfig(), lastRunConfigPath_); lastSessionSaved = true; }
     catch (const FileError& e) { logExtraError(e.toString()); }
 
-    try { writeConfig(getGlobalCfgBeforeExit(), globalCfgFilePath_); }
+    try { writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); }
     catch (const FileError& e) { logExtraError(e.toString()); }
 }
 
@@ -1325,7 +1328,7 @@ void MainDialog::setGlobalCfgOnInit(const GlobalConfig& globalCfg)
 }
 
 
-GlobalConfig MainDialog::getGlobalCfgBeforeExit()
+GlobalConfig MainDialog::getGlobalCfgBeforeExit(bool lastSessionSaved)
 {
     Freeze(); //no need to Thaw() again!!
     recalcMaxFolderPairsVisible();
@@ -1373,6 +1376,8 @@ GlobalConfig MainDialog::getGlobalCfgBeforeExit()
              globalSettings.mainDlg.config.lastSortAscending) = cfggrid::getDataView(*m_gridCfgHistory).getSortDirection();
     //--------------------------------------------------------------------------------
     globalSettings.mainDlg.config.lastUsedFiles = activeConfigFiles_;
+    if (lastSessionSaved && lastSavedCfg_ != getConfig()) //exit without saveOldConfig(), e.g. system shutdown:
+        globalSettings.mainDlg.config.lastUsedFiles.clear(); //ensure next app start will load [Last session] instead of the original non-modified config selection
 
     //write list of last used folders
     globalSettings.mainDlg.folderHistoryLeft  = folderHistoryLeft_ ->getList();
