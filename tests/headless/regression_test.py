@@ -1135,6 +1135,24 @@ def source_survives_next_sync(s, r1, name="x.bin", **opts):
     expect((s.R / name).exists(), "the file was not copied again", r2)
 
 
+def source_fails_after_deletion(s, path="L/x.bin"):
+    """environment: the first block is read twice: 1. as a check before the old target is deleted 2. for the copy => the second read fails, just once"""
+    return failing_system_call(s, """
+        static int firstBlocks = 0;
+        static ssize_t myRead(int fd, void* buf, size_t len)
+        {
+            char path[PATH_MAX] = "";
+            if (fcntl(fd, F_GETPATH, path) == 0 && !strcmp(path, "%s") && lseek(fd, 0, SEEK_CUR) == 0 && ++firstBlocks == 2)
+            {
+                fprintf(stderr, "TEST read failed\\n");
+                errno = EIO;
+                return -1;
+            }
+            return read(fd, buf, len);
+        }
+        REPLACE(myRead, read)""" % os.path.realpath(s.root / path))
+
+
 @test
 def db2_cancelled_direct_copy():
     s = Scenario("db2-cancel")
@@ -1149,8 +1167,7 @@ def db2_failed_direct_copy():
     """The source can't be read for a moment (locked, network drop)."""
     s = Scenario("db2-fail")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run("act=dir:r:x.bin", env=source_fails_after_deletion(s), failsafe=0, delete="permanent")
     source_survives_next_sync(s, r)
 
 
@@ -1158,8 +1175,7 @@ def db2_failed_direct_copy():
 def db2_failed_direct_copy_versioning():
     s = Scenario("db2-fail-versioning")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="versioning", versdir=s.root / "V")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run("act=dir:r:x.bin", env=source_fails_after_deletion(s), failsafe=0, delete="versioning", versdir=s.root / "V")
     source_survives_next_sync(s, r)
 
 
@@ -1216,8 +1232,7 @@ def db2_failed_direct_copy_to_the_left():
     s.write("R/x.bin", "good old version", t); s.write("R/other.txt", "o", t)
     s.run()
     s.write("L/x.bin", "unwanted change", t + 1000)
-    r = s.run("act=dir:l:x.bin", f"hook=PHASE 3::chmod 000 '{s.R}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.R / "x.bin", 0o644)
+    r = s.run("act=dir:l:x.bin", env=source_fails_after_deletion(s, "R/x.bin"), failsafe=0, delete="permanent")
     expect(not (s.L / "x.bin").exists(), "test setup: the overwrite should have failed after the target was deleted", r)
     r2 = s.run(delete="permanent")
     expect(s.read("L/x.bin") == s.read("R/x.bin") == "good old version", "the failed overwrite was taken for a deletion by the user\n" + r.out, r2)
@@ -1295,8 +1310,7 @@ def db2_control_ordinary_update_is_a_conflict_afterwards():
     s.write("L/x.bin", "v1", now() - 5000)
     s.run()
     s.write("L/x.bin", "v2!", now() - 1000)
-    r = s.run(f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", failsafe=0, delete="permanent")
-    os.chmod(s.L / "x.bin", 0o644)
+    r = s.run(env=source_fails_after_deletion(s), failsafe=0, delete="permanent")
     expect(not (s.R / "x.bin").exists(), "test setup", r)
     r = s.run(delete="permanent")
     expect(s.read("L/x.bin") == "v2!", "source lost", r)
@@ -1307,9 +1321,10 @@ def db2_control_retry_after_deletion_ends_in_sync():
     """The second attempt succeeds: the database must know the item afterwards (a deletion on the right is then propagated)."""
     s = Scenario("db2-retry")
     reverted_change(s)
-    r = s.run("act=dir:r:x.bin", f"hook=PHASE 3::chmod 000 '{s.L}/x.bin'", f"hook=^ERROR::chmod 644 '{s.L}/x.bin'",
+    r = s.run("act=dir:r:x.bin", f"hook=^ERROR::test ! -e '{s.R}/x.bin' && echo target is gone", env=source_fails_after_deletion(s),
               failsafe=0, delete="permanent", onerror="retry:2")
-    expect(s.read("R/x.bin") == "good old version", "retry failed", r)
+    expect(r.has("-> target is gone"), "test setup: the first attempt should have failed after the target was deleted", r)
+    expect(s.read("R/x.bin") == "good old version" and "errors=0" in r.out, "retry failed", r)
     s.remove("R/x.bin")
     r = s.run(delete="permanent")
     expect(not (s.L / "x.bin").exists(), "a real deletion is not propagated any more", r)
