@@ -276,6 +276,29 @@ void MainDialog::onStart(wxCommandEvent& event)
 }
 
 
+namespace
+{
+//wxFD_OVERWRITE_PROMPT only checks the name as typed by the user => ask again if we had to append the file extension
+bool confirmReplaceExisting(wxWindow* parent, const Zstring& filePath) //"false": error/cancel
+{
+    try
+    {
+        if (!itemExists(filePath)) //throw FileError
+            return true;
+    }
+    catch (const FileError& e)
+    {
+        showNotificationDialog(parent, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(e.toString()));
+        return false;
+    }
+
+    return showConfirmationDialog(parent, DialogInfoType::warning, PopupDialogCfg().setTitle(_("Confirm")).
+                                  setMainInstructions(replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(getItemName(filePath)))),
+                                  _("Replace")) == ConfirmationButton::accept;
+}
+}
+
+
 void MainDialog::onConfigSave(wxCommandEvent& event)
 {
     const Zstring activeCfgFilePath = !equalNativePath(activeConfigFile_, lastRunConfigPath_) ? activeConfigFile_ : Zstring();
@@ -297,7 +320,11 @@ void MainDialog::onConfigSave(wxCommandEvent& event)
 
     Zstring targetFilePath = utfTo<Zstring>(fileSelector.GetPath());
     if (!endsWithAsciiNoCase(targetFilePath, Zstr(".ffs_real"))) //no weird shit!
+    {
         targetFilePath += Zstr(".ffs_real");          //https://freefilesync.org/forum/viewtopic.php?t=9451#p34724
+        if (!confirmReplaceExisting(this, targetFilePath))
+            return;
+    }
 
     const FfsRealConfig currentCfg = getConfiguration();
     try
