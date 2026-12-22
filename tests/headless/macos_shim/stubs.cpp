@@ -59,11 +59,88 @@ void zen::moveToRecycleBin(const Zstring& itemPath)
         THROW_LAST_FILE_ERROR(L"test: recycle bin rename failed", "rename");
 }
 
-//--- afs/concrete.cpp: native paths only ---
+//--- stand-in for FTP/SFTP/Google Drive: a different device type without permissions and without native path, which stores its files in a local folder
+namespace
+{
+class RemoteLikeDevice : public AbstractFileSystem
+{
+public:
+    RemoteLikeDevice(const AfsDevice& local, bool cloud) : local_(local), cloud_(cloud) {}
+
+private:
+    using AFS = AbstractFileSystem;
+    AbstractPath loc(const AfsPath& p) const { return AbstractPath(local_, p); }
+    static AbstractPath loc(const AbstractPath& p) { return static_cast<const RemoteLikeDevice&>(p.afsDevice.ref()).loc(p.afsPath); }
+    Zstring prefix() const { return cloud_ ? "cloud:" : "remote:"; }
+
+    Zstring getInitPathPhrase(const AfsPath& p) const override { return prefix() + AFS::getInitPathPhrase(loc(p)); }
+    std::vector<Zstring> getPathPhraseAliases(const AfsPath& p) const override { return {getInitPathPhrase(p)}; }
+    std::wstring getDisplayPath(const AfsPath& p) const override { return utfTo<std::wstring>(prefix()) + AFS::getDisplayPath(loc(p)); }
+    bool isNullFileSystem() const override { return false; }
+    std::weak_ordering compareDeviceSameAfsType(const AbstractFileSystem& rhs) const override
+    {
+        const auto& r = static_cast<const RemoteLikeDevice&>(rhs);
+        if (const auto cmp = cloud_ <=> r.cloud_; cmp != 0) return cmp;
+        return local_ <=> r.local_;
+    }
+    ItemType getItemType(const AfsPath& p) const override { return AFS::getItemType(loc(p)); }
+    std::optional<ItemType> getItemTypeIfExists(const AfsPath& p) const override { return AFS::getItemTypeIfExists(loc(p)); }
+    void createFolderPlain (const AfsPath& p) const override { AFS::createFolderPlain (loc(p)); }
+    void removeFilePlain   (const AfsPath& p) const override { AFS::removeFilePlain   (loc(p)); }
+    void removeSymlinkPlain(const AfsPath& p) const override { AFS::removeSymlinkPlain(loc(p)); }
+    void removeFolderPlain (const AfsPath& p) const override { AFS::removeFolderPlain (loc(p)); }
+    void removeFolderIfExistsRecursion(const AfsPath& p, const std::function<void(const std::wstring&)>& onFile,
+                                       const std::function<void(const std::wstring&)>& onLink, const std::function<void(const std::wstring&)>& onFolder) const override
+    { AFS::removeFolderIfExistsRecursion(loc(p), onFile, onLink, onFolder); }
+    AbstractPath getSymlinkResolvedPath(const AfsPath& p) const override { throw FileError(L"test: symlinks not supported"); }
+    bool equalSymlinkContentForSameAfsType(const AfsPath&, const AbstractPath&) const override { throw FileError(L"test: symlinks not supported"); }
+    std::unique_ptr<InputStream> getInputStream(const AfsPath& p) const override { return AFS::getInputStream(loc(p)); }
+
+    struct OutStream : public OutputStreamImpl
+    {
+        explicit OutStream(std::unique_ptr<OutputStream>&& s) : s_(std::move(s)) {}
+        size_t getBlockSize() override { return s_->getBlockSize(); }
+        size_t tryWrite(const void* buf, size_t n, const IoCallback& cb) override { return s_->tryWrite(buf, n, cb); }
+        FinalizeResult finalize(const IoCallback& cb) override { return s_->finalize(cb); }
+        std::unique_ptr<OutputStream> s_;
+    };
+    std::unique_ptr<OutputStreamImpl> getOutputStream(const AfsPath& p, std::optional<uint64_t> size, std::optional<time_t> modTime) const override
+    { return std::make_unique<OutStream>(AFS::getOutputStream(loc(p), size, modTime)); }
+
+    void traverseFolderRecursive(const TraverserWorkload& wl, size_t parallelOps) const override { AFS::traverseFolderRecursive(local_, wl, parallelOps); }
+    bool supportsPermissions(const AfsPath&) const override { return false; }
+    void moveAndRenameItemForSameAfsType(const AfsPath& from, const AbstractPath& to) const override { AFS::moveAndRenameItem(loc(from), loc(to)); }
+    FileCopyResult copyFileForSameAfsType(const AfsPath& from, const StreamAttributes& attr, const AbstractPath& to, bool, const IoCallback& cb) const override
+    { return copyFileAsStream(from, attr, to, cb); }
+    void copyNewFolderForSameAfsType(const AfsPath&, const AbstractPath& to, bool) const override { AFS::createFolderPlain(to); }
+    void copySymlinkForSameAfsType(const AfsPath&, const AbstractPath&, bool) const override { throw FileError(L"test: symlinks not supported"); }
+    FileIconHolder getFileIcon      (const AfsPath&, int) const override { return {}; }
+    ImageHolder    getThumbnailImage(const AfsPath&, int) const override { return {}; }
+    void authenticateAccess(const RequestPasswordFun&) const override {}
+    bool hasNativeTransactionalCopy() const override { return cloud_; }
+    int64_t getFreeDiskSpace(const AfsPath&) const override { return -1; }
+    std::unique_ptr<RecycleSession> createRecyclerSession(const AfsPath&) const override { throw RecycleBinUnavailable(L"test: no recycle bin"); }
+    void moveToRecycleBin(const AfsPath&) const override { throw RecycleBinUnavailable(L"test: no recycle bin"); }
+
+    const AfsDevice local_;
+    const bool cloud_; //like Google Drive: hasNativeTransactionalCopy()
+};
+}
+
+//--- afs/concrete.cpp: native paths, "remote:<local path>" and "cloud:<local path>" ---
 void fff::initAfs(const AfsConfig&) {}
 void fff::teardownAfs() {}
 AbstractPath fff::getNullPath() { return createItemPathNativeNoFormatting(Zstring()); }
-AbstractPath fff::createAbstractPath(const Zstring& phrase) { return createItemPathNative(phrase); }
+AbstractPath fff::createAbstractPath(const Zstring& phrase)
+{
+    for (const bool cloud : {false, true})
+        if (const Zstring prefix = cloud ? "cloud:" : "remote:"; startsWith(phrase, prefix))
+        {
+            const AbstractPath local = createItemPathNative(afterFirst(phrase, prefix, IfNotFoundReturn::none));
+            return AbstractPath(makeSharedRef<RemoteLikeDevice>(local.afsDevice, cloud), local.afsPath);
+        }
+    return createItemPathNative(phrase);
+}
 
 //--- base/icon_loader.cpp: declarations come from macos_shim/icon_loader_stub.h ---
 #include "icon_loader_stub.h"

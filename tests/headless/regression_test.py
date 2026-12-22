@@ -237,6 +237,23 @@ def followed_symlink_update_with_versioning_on_other_volume():
     expect((s.R / "link.txt").is_symlink() and s.read("R/real/real.txt") == "new", "the link was replaced instead of followed", r)
 
 
+@test
+def first_sync_to_missing_folder_without_permission_support():
+    """'Copy permissions' must be ignored for a device that has none, for the base folder as for every other item."""
+    s = Scenario("perms-remote")
+    s.write("L/sub/a.txt", "x")
+    r = s.run(right=f"remote:{s.root}/new/base", perms=1, variant="update")
+    expect("errors=0" in r.out and s.read("new/base/sub/a.txt") == "x", "the first sync failed", r)
+
+
+@test
+def first_sync_to_missing_folder_copies_permissions():
+    s = Scenario("perms-local")
+    s.write("L/a.txt", "x"); os.chmod(s.L, 0o750)
+    r = s.run(right=s.root / "new/base", perms=1, variant="update")
+    expect(s.read("new/base/a.txt") == "x" and (s.root / "new/base").stat().st_mode & 0o777 == 0o750, "base folder permissions not copied", r)
+
+
 # ------------------------------------------------ versioning.cpp ------------------------------------------------
 @test
 def versioning_of_two_pairs_keeps_both_files():

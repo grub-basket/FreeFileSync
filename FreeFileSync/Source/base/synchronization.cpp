@@ -2394,10 +2394,16 @@ bool createBaseFolder(BaseFolderPair& baseFolder, bool copyFilePermissions, Phas
             {
                 if (baseFolder.getFolderStatus<sideSrc>() == BaseFolderStatus::existing) //copy file permissions
                 {
-                    if (const std::optional<AbstractPath> parentPath = AFS::getParentPath(folderPath))
+                    const AbstractPath sourcePath = baseFolder.getAbstractPath<sideSrc>();
+                    const std::optional<AbstractPath> parentPath = AFS::getParentPath(folderPath);
+                    if (parentPath)
                         AFS::createFolderIfMissingRecursion(*parentPath); //throw FileError
 
-                    AFS::copyNewFolder(baseFolder.getAbstractPath<sideSrc>(), folderPath, copyFilePermissions); //throw FileError
+                    const bool copyPermissionsFp = copyFilePermissions && //copy permissions only if asked for and supported by *both* sides!
+                                                   AFS::supportPermissionCopy(sourcePath, parentPath ? *parentPath : folderPath); //throw FileError
+                    //folderPath is not yet existing => check parent folder
+
+                    AFS::copyNewFolder(sourcePath, folderPath, copyPermissionsFp); //throw FileError
                 }
                 else
                     AFS::createFolderIfMissingRecursion(folderPath); //throw FileError
