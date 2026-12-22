@@ -5,6 +5,7 @@ Usage (inside run_sandboxed.sh, see README.md):   python3 regression_test.py [te
     FFS_TEST_VOL2=<dir>  folder on another volume, for the cross-volume cases
 """
 import os
+import re
 import subprocess
 import sys
 import traceback
@@ -298,9 +299,115 @@ def cancelled_archive_keeps_previous_version():
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
 
 
+def pairs(s, count):
+    """R1, R2, ... are archived by <count> folder pairs that share the versioning folder; L1, L2, ... stay empty"""
+    for n in range(1, count + 1):
+        (s.root / f"L{n}").mkdir()
+        (s.root / f"R{n}").mkdir(exist_ok=True)
+    s.L, s.R = s.root / "L1", s.root / "R1"
+    more = {f"{side}{n}": s.root / f"{side[0].upper()}{n}" for n in range(2, count + 1) for side in ("left", "right")}
+    return dict(more, variant="mirror", delete="versioning")
+
+
 def files(folder):
     """{relative path: content} of all files, no matter where the folder is"""
     return {str(p.relative_to(folder)): p.read_text(errors="replace") for p in sorted(folder.rglob("*")) if p.is_file()}
+
+
+@test
+def versioning_of_three_pairs_time_stamp_styles():
+    """Every colliding file gets its own time stamp, and a version keeps a name that the age/count limits understand."""
+    stamp = r"\d{4}-\d\d-\d\d \d{6}"
+    for style, pattern in (("file", rf"sub/x\.txt {stamp}\.txt"), ("folder", rf"{stamp}/sub/x\.txt")):
+        s = Scenario(f"version-three-{style}")
+        for p in "123":
+            s.write(f"R{p}/sub/x.txt", f"content {p}")
+        r = s.run(versdir=s.root / "V", versstyle=style, **pairs(s, 3))
+        kept = files(s.root / "V")
+        expect(sorted(kept.values()) == ["content 1", "content 2", "content 3"], f"a version was erased, left: {kept}", r)
+        expect(all(re.fullmatch(pattern, name) for name in kept), f"unexpected names: {list(kept)}", r)
+
+
+@test
+def versioning_of_two_pairs_replace_style():
+    """'Replace' has only one name per file: keep the version made first, and don't lose the second file."""
+    s = Scenario("version-pairs-replace")
+    for p in "12":
+        s.write(f"R{p}/x.txt", f"content {p}")
+    r = s.run(versdir=s.root / "V", versstyle="replace", **pairs(s, 2))
+    expect(s.read("V/x.txt") == "content 1", f"wrong version: {s.tree('V')}", r)
+    expect(s.read("R2/x.txt") == "content 2", "the second file is lost", r)
+    expect("errors=1" in r.out, "the second file was not archived, but no error was reported", r)
+
+
+@test
+def versioning_of_names_that_differ_in_case():
+    """Case-sensitive source, case-insensitive versioning folder: a.txt and A.txt are the same version path."""
+    for style in ("file", "folder", "replace"):
+        s = Scenario(f"version-case-{style}")
+        v = other_volume(s)
+        (v / "probe").write_text("")
+        expect((v / "PROBE").exists(), "test setup: FFS_TEST_VOL2 must be case-insensitive")
+        os.rename(v / "probe", s.root / "R/probe")
+        s.write("R/a.txt", "lower"); s.write("R/A.txt", "upper")
+        expect(len(list(s.R.iterdir())) == 3, "test setup: FFS_TEST_BASE must be case-sensitive")
+        r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle=style)
+        kept = list(files(v).values()) + [c for p, c in files(s.R).items() if p != "probe"]
+        expect({"lower", "upper"} <= set(kept), f"{style}: a version was erased, left: {kept}", r)
+        if style != "replace":
+            expect("errors=0" in r.out, f"{style}: should work without error", r)
+
+
+@test
+def versioning_of_names_that_differ_in_case_case_sensitive():
+    """Case-sensitive versioning folder: no conflict, so no error either."""
+    s = Scenario("version-case-sensitive")
+    s.write("R/Sub/a.txt", "1"); s.write("R/sub/a.txt", "2"); s.write("R/b.txt", "3"); s.write("R/B.txt", "4")
+    for n in range(2):
+        r = s.run(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="replace")
+        expect("errors=0" in r.out, "different files were taken for the same one", r)
+        expect(files(s.root / "V") == {"Sub/a.txt": "1", "sub/a.txt": "2", "b.txt": "3", "B.txt": "4"}, "versions are missing", r)
+        if n == 0: #second time: replace all of them
+            s.write("R/Sub/a.txt", "1"); s.write("R/sub/a.txt", "2"); s.write("R/b.txt", "3"); s.write("R/B.txt", "4")
+
+
+@test
+def versioning_does_not_touch_version_with_same_time_stamp():
+    """A second sync within the same second (or on another machine) must not replace the versions of the first."""
+    for style in ("file", "folder"):
+        s = Scenario(f"version-same-second-{style}")
+        a = dict(variant="mirror", delete="versioning", versdir=s.root / "V", versstyle=style, time=now())
+        s.write("R/x.txt", "first")
+        s.run(**a)
+        s.write("R/x.txt", "second")
+        r = s.run(**a)
+        expect(sorted(files(s.root / "V").values()) == ["first", "second"], f"left: {files(s.root / 'V')}", r)
+
+
+@test
+def versioning_of_same_file_twice_in_one_sync():
+    """Two pairs with the same target: the second one archives the file that the first one has just created."""
+    s = Scenario("version-same-source")
+    s.write("L/x.txt", "new", now() - 100); s.write("R/x.txt", "old", now() - 5000)
+    (s.root / "L2").mkdir()
+    r = s.run(left2=s.root / "L2", right2=s.R, variant="mirror", delete="versioning", versdir=s.root / "V", versstyle="file")
+    kept = sorted(files(s.root / "V").values())
+    expect(kept == ["new", "old"], f"a version was erased, left: {kept}", r)
+
+
+@test
+def versioning_retry_after_error_uses_same_name():
+    """Retrying the same file must finish its version instead of adding another one or failing with 'already existing'."""
+    for style in ("file", "folder", "replace"):
+        s = Scenario(f"version-retry-{style}")
+        v = other_volume(s)
+        s.write("R/sub/a.txt", "content"); os.chmod(s.R / "sub", 0o555) #copy to other volume works, but deleting the source fails
+        try:
+            r = s.run(variant="mirror", delete="versioning", versdir=v, versstyle=style, onerror="retry:2")
+        finally:
+            os.chmod(s.R / "sub", 0o755)
+        expect(s.read("R/sub/a.txt") == "content", "test setup: source should not be deletable", r)
+        expect(list(files(v).values()) == ["content"], f"{style}: expected exactly one version, found {files(v)}", r)
 
 
 def locked_source(s, versdir, **opts):
