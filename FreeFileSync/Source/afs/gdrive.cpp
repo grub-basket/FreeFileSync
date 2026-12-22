@@ -3680,6 +3680,17 @@ private:
     }
     //----------------------------------------------------------------------------------------------------------------
 
+    void testReadAccess(const AfsPath& sourcePath, const AbstractPath& targetPath, //throw FileError, (ErrorFileLocked), X
+                        const IoCallback& notifyUnbufferedIO /*throw X*/) const override
+    {
+        if (const auto* fsTarget = dynamic_cast<const GdriveFileSystem*>(&targetPath.afsDevice.ref());
+            fsTarget && equalAsciiNoCase(gdriveLogin_.email, fsTarget->gdriveLogin_.email))
+            //see copyFileForSameAfsType(): copied by Google => nothing to download; not even possible for e.g. Google Docs!
+            getItemType(sourcePath); //throw FileError
+        else
+            AbstractFileSystem::testReadAccess(sourcePath, targetPath, notifyUnbufferedIO); //throw FileError, X
+    }
+
     //symlink handling: follow
     //already existing: undefined behavior! (e.g. fail/overwrite/auto-rename)
     //=> actual behavior: 1. fails or 2. creates duplicate (unlikely)

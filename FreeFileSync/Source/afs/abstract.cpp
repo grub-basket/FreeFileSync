@@ -160,6 +160,28 @@ AFS::FileCopyResult AFS::copyFileAsStream(const AfsPath& sourcePath, const Strea
 }
 
 
+void AFS::testReadAccess(const AfsPath& sourcePath, const AbstractPath& targetPath, const IoCallback& notifyUnbufferedIO /*throw X*/) const //throw FileError, ErrorFileLocked, X
+{
+    auto streamIn = getInputStream(sourcePath); //throw FileError, ErrorFileLocked
+
+    const size_t blockSize = streamIn->getBlockSize(); //throw FileError
+    void* buf = allocPageAligned(blockSize); //throw std::bad_alloc; see unbufferedStreamCopy()
+    ZEN_ON_SCOPE_EXIT(::free(buf));
+
+    //don't stop after a short read: small files are read until EOF => no aborted download => FTP connection can be reused
+    for (uint64_t bytesTotal = 0; bytesTotal < blockSize;)
+    {
+        const size_t bytesRead = streamIn->tryRead(buf, blockSize, [&](int64_t /*bytesDelta*/) //throw FileError, ErrorFileLocked, X
+        {
+            if (notifyUnbufferedIO) notifyUnbufferedIO(0); //throw X; allow cancel, but don't count: same bytes will be reported again during copy!
+        });
+        if (bytesRead == 0) //end of file
+            break;
+        bytesTotal += bytesRead;
+    }
+}
+
+
 //already existing + no onDeleteTargetFile: undefined behavior! (e.g. fail/overwrite/auto-rename)
 AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, const StreamAttributes& sourceAttr, //throw FileError, ErrorFileLocked, X
                                                const AbstractPath& targetPath,
@@ -240,7 +262,8 @@ AFS::FileCopyResult AFS::copyFileTransactional(const AbstractPath& sourcePath, c
                 -> higher performance on unbuffered drives (e.g. USB-sticks)                     */
         if (onDeleteTargetFile)
         {
-            getItemType(sourcePath); //throw FileError; at least make sure source is existing before target is gone, e.g. source volume was disconnected
+            //source volume disconnected, permission denied, file locked, ...? => find out before target is gone!
+            sourcePath.afsDevice.ref().testReadAccess(sourcePath.afsPath, targetPath, notifyUnbufferedIO); //throw FileError, ErrorFileLocked, X
             onDeleteTargetFile(); //throw X
         }
 

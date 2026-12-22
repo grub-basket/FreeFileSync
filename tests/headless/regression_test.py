@@ -505,6 +505,29 @@ def vanished_source_during_move_keeps_target_file():
             expect(s.read("R/new/a.txt") == "precious" and s.read("R/old/a.txt") is None, "the next sync should finish the move", r)
 
 
+@test
+def unreadable_source_keeps_directly_overwritten_file():
+    """Without temporary file the old version is deleted first: only after the source could really be read, not just found."""
+    for opts in (dict(failsafe=0), dict(right="cloud:")):
+        s = Scenario("source-unreadable")
+        if "right" in opts:
+            opts["right"] += str(s.R)
+        f = s.write("L/a.txt", "new version", now()); s.write("R/a.txt", "old", now() - 5000)
+        s.write("L/b.txt", "new version", now()); s.write("R/b.txt", "old", now() - 5000)
+        s.write("L/empty.txt", "", now()); s.write("R/empty.txt", "old", now() - 5000)
+        os.chmod(f, 0)
+        try:
+            r = s.run(**opts, **MIRROR)
+        finally:
+            os.chmod(f, 0o644)
+        expect(s.read("R/a.txt") == "old", "the old version was deleted although the source can't be read", r)
+        expect("errors=1 " in r.out, "exactly one error should be reported", r)
+        expect("items=2/3 bytes=11/22" in r.out, "wrong progress: bytes read by the check must not count", r)
+        expect(s.read("R/b.txt") == "new version" and s.read("R/empty.txt") == "", "the other files should be updated", r)
+        r = s.run(**opts, **MIRROR)
+        expect(s.read("R/a.txt") == "new version" and "errors=0" in r.out, "the next sync should work", r)
+
+
 # ------------------------------------------------ dir_lock.cpp ------------------------------------------------
 @test
 def lock_taken_over_by_someone_else_is_not_deleted():

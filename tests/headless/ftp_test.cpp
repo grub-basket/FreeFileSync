@@ -30,7 +30,7 @@ namespace fs = std::filesystem;
 using std::string;
 
 //================================================= fake server =================================================
-struct Node { bool isDir = false; string data; time_t mtime = 0; bool unreadable = false; /*directory without "r", but with "x"*/ };
+struct Node { bool isDir = false; string data; time_t mtime = 0; bool unreadable = false; /*directory without "r", but with "x"; file: no "r"*/ };
 
 class FakeFtp
 {
@@ -186,7 +186,7 @@ private:
             }
             else if (cmd == "RETR")
             {
-                if (!isFile) { reply("550 Failed to open file."); continue; }
+                if (!isFile || it->second.unreadable) { reply("550 Failed to open file."); continue; }
                 const string content = it->second.data;
                 reply("150 Opening BINARY mode data connection."); l.unlock();
                 const int d = openData(); sendAll(d, content); ::close(d); reply("226 Transfer complete.");
@@ -515,6 +515,37 @@ TEST(two_servers_on_one_host_new_server_answers_first)
     const Result r = s.run({"left=" + newFtp.url("/base"), "right=" + (s.root / "one").string(), "left2=" + oldFtp.url("/base") + "|pwprompt", "right2=" + (s.root / "two").string(), "variant=mirror"});
     dumpLog(oldFtp);
     expect(fs::exists(s.root / "one/a.txt") && fs::exists(s.root / "two/a.txt"), "one of the servers could not be read", r);
+}
+
+//================================= overwrite without temporary file (failsafe=0) =================================
+//the start of the source is read before the old target is deleted
+TEST(unreadable_source_keeps_old_target)
+{
+    Scenario s("read-first"); FakeFtp ftp(FakeFtp::vsftpd);
+    ftp.mkdir("/base"); ftp.put("/base/a.txt", "new version"); ftp.put("/base/b.txt", "new version"); ftp.setUnreadable("/base/a.txt");
+    s.write("a.txt", "old"); s.write("b.txt", "old");
+    const Result r = s.mirrorFromFtp(ftp, {"failsafe=0"}); dumpLog(ftp);
+    expect(r.has("errors=1") && s.read("a.txt") == "old", "the old version was deleted although the server file can't be read", r);
+    expect(s.read("b.txt") == "new version", "the other file should be updated", r);
+}
+TEST(aborted_download_does_not_disturb_next_command) //big files are not read to the end by that check
+{
+    const string big(20'000'000, 'x'), big2(5'000'000, 'y');
+    for (const bool toFtp : {false, true})
+    {
+        Scenario s("read-abort"); FakeFtp ftp(FakeFtp::vsftpd);
+        ftp.mkdir("/base"); ftp.mkdir("/target");
+        const std::map<string, string> files{{"a.bin", big}, {"b.bin", big2}, {"c.txt", "new version"}, {"d.txt", ""}, {"e.bin", big}};
+        for (const auto& [name, data] : files) { ftp.put("/base/" + name, data); ftp.put("/target/" + name, "old"); s.write(name, "old"); }
+        const Result r = toFtp ? s.run({"left=" + ftp.url("/base"), "right=" + ftp.url("/target"), "variant=mirror", "cmp=size", "delete=permanent", "failsafe=0"}) :
+                         s.mirrorFromFtp(ftp, {"failsafe=0"});
+        int logins = 0, downloads = 0;
+        for (const string& l : ftp.takeLog()) { logins += l.starts_with("USER"); downloads += l.starts_with("RETR"); }
+        std::cout << "        logins=" << logins << " downloads=" << downloads << std::endl;
+        expect(r.has("errors=0"), "sync failed", r);
+        expect(r.has(" bytes=45000011/45000011"), "bytes were counted twice", r);
+        for (const auto& [name, data] : files) expect((toFtp ? ftp.get("/target/" + name) : s.read(name)) == data, "wrong content: " + name, r);
+    }
 }
 
 int main(int argc, char* argv[])
