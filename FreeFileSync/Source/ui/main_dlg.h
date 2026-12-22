@@ -38,7 +38,8 @@ public:
     //- switching from batch run to GUI on warnings dialog
     static void create(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
                        const GlobalConfig& globalCfg, const Zstring& globalCfgFilePath, //take over ownership => save on exit
-                       bool startComparison);
+                       bool startComparison,
+                       const FfsGuiConfig* lastSavedCfg = nullptr); //set if "guiCfg" may contain unsaved changes
 
 private:
     MainDialog(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
@@ -64,7 +65,7 @@ private:
     void setConfig(const FfsGuiConfig& newGuiCfg, const std::vector<Zstring>& cfgFilePaths);
 
     void setGlobalCfgOnInit(const GlobalConfig& globalCfg); //messes with Maximize(), window sizes, so call just once!
-    GlobalConfig getGlobalCfgBeforeExit(); //destructive "get" thanks to "Iconize(false), Maximize(false)"
+    GlobalConfig getGlobalCfgBeforeExit(bool lastSessionSaved = false /*LastRun.ffs_gui was written*/); //destructive "get" thanks to "Iconize(false), Maximize(false)"
 
     bool loadConfiguration(const std::vector<Zstring>& filepaths, bool ignoreBrokenConfig = false); //"false": error/cancel
 

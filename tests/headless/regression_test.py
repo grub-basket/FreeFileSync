@@ -4,11 +4,14 @@ Usage (inside run_sandboxed.sh, see README.md):   python3 regression_test.py [te
     FFS_DRIVER=<path>    engine build to test
     FFS_TEST_VOL2=<dir>  folder on another volume, for the cross-volume cases
 """
+import csv
+import io
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
-from ffstest import Scenario, now
+from ffstest import DRIVER, Scenario, now
 
 VOL2 = Path(os.environ.get("FFS_TEST_VOL2", "/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2"))
 TESTS = {}
@@ -611,6 +614,89 @@ def cancelled_archive_keeps_previous_version():
     expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
     expect((s.R / "big.bin").exists(), "test setup: archiving should not have finished", r)
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
+
+
+# ------------------------------------------------ zen/time.h, ui/main_dlg.cpp ------------------------------------------------
+HERE = Path(__file__).resolve().parent
+SRC = HERE / "../.."
+
+
+def cut(path, begin, end):
+    """the part of a source file from the line with 'begin' up to (without) the next line with 'end'"""
+    text = (SRC / path).read_text()
+    a = text.index(begin)
+    return text[text.rindex("\n", 0, a) + 1: text.rindex("\n", a, text.index(end, a)) + 1]
+
+
+def compile_test(s, name, extra=(), engine=False):
+    """build tests/headless/<name>.cpp with the flags of build.sh inside the scenario folder"""
+    brew, exe = "/opt/homebrew", s.root / name
+    cmd = ["clang++", "-std=c++26", "-O1", "-g", "-DNDEBUG", *extra, "-include", str(HERE / "macos_shim/shim.h"), "-include", str(SRC / "zen/i18n.h"),
+           "-DWXINTL_NO_GETTEXT_MACRO", "-DZEN_HEADLESS_TEST", f"-I{s.root}", f"-I{HERE}/macos_shim", f"-I{SRC}", f"-I{SRC}/zenXml",
+           f"-I{brew}/opt/openssl@3/include", f"-I{brew}/include", f"-I{brew}/include/glib-2.0", f"-I{brew}/lib/glib-2.0/include", "-Wno-everything", str(HERE / f"{name}.cpp"), "-o", str(exe)]
+    if engine:
+        objs = Path(DRIVER).parent / "obj"
+        cmd += [str(o) for o in sorted(objs.glob("*.o")) if o.name != "ffs_headless.cpp.o"]
+        cmd += [f"-L{brew}/lib", "-lglib-2.0", "-lgobject-2.0", "-lgio-2.0", "-lz"]
+    r = subprocess.run(cmd, capture_output=True, text=True, env={**os.environ, "TMPDIR": str(s.root)})
+    expect(r.returncode == 0, f"test setup: {name} doesn't compile\n" + r.stderr[-6000:])
+    return exe
+
+
+def run_exe(s, exe, *args, **env):
+    r = subprocess.run([str(exe), *map(str, args)], capture_output=True, env={**os.environ, **s.env, **env}) #no text=True: it changes "\r" to "\n"
+    return r.returncode, (r.stdout + r.stderr).decode(errors="replace")
+
+
+@test
+def format_time_keeps_utc_components():
+    """The time stamp sent to FTP and Google Drive must not depend on daylight saving of the local time zone."""
+    s = Scenario("formattime")
+    exe = compile_test(s, "format_time_test")
+    expect(run_exe(s, exe, 1774751400, TZ="Europe/Berlin")[1].split() == ["20260329023000", "2026-03-29T02:30:00.000Z"], "Berlin: " + run_exe(s, exe, 1774751400, TZ="Europe/Berlin")[1])
+    bad = {}
+    for tz in ("UTC", "Europe/Berlin", "Europe/London", "America/New_York", "America/Los_Angeles", "Australia/Sydney", "America/Sao_Paulo", "America/Havana", "Asia/Beirut", "Asia/Kolkata", "Pacific/Apia"):
+        rc, out = run_exe(s, exe, TZ=tz)
+        if rc:
+            bad[tz] = out.strip()
+    expect(not bad, "wrong time stamps: " + "\n".join(f"{k}: {v}" for k, v in bad.items()))
+
+
+@test
+def csv_export_quotes_special_characters():
+    s = Scenario("csv")
+    (s.root / "csv_extract.inc").write_text(cut("FreeFileSync/Source/ui/main_dlg.cpp", "auto fmtValue = [&]", "//generate header"))
+    exe = compile_test(s, "csv_test")
+    for sep in ",;":
+        row = ["plain", 'a",b.txt', 'say "hi".txt', "line\nbreak.txt", "cr\rx", '"', "a,b;c", ""]
+        rc, out = run_exe(s, exe, sep, *row)
+        got = list(csv.reader(io.StringIO(out, newline=""), delimiter=sep))
+        expect(got == [row], f"read back: {got}")
+
+
+def partial_sync(name, *more):
+    s = Scenario(name)
+    s.write("L/X/a.txt", "a"); s.write("L/X/b.txt", "excluded"); s.write("L/other.txt", "other")
+    main_dlg = "FreeFileSync/Source/ui/main_dlg.cpp"
+    (s.root / "partial_sync_extract.inc").write_text("namespace\n{\n" + cut(main_dlg, "//user expectations for partial sync:", "return output;") + "    return output;\n}\n}\n"
+                                                     + "namespace\n{\n" + cut(main_dlg, "void appendInactive(", "void MainDialog::setLastOperationLog("))
+    exe = compile_test(s, "partial_sync_test", ["-fsanitize=address"], engine=True)
+    return s, lambda cmd: run_exe(s, exe, s.L, s.R, "X", "X/b.txt", cmd, *more, ASAN_OPTIONS="detect_container_overflow=0")
+
+
+@test
+def sync_selection_of_vanished_folder():
+    """'Synchronize selection': excluded items that are destroyed because their folder is gone must not be accessed afterwards."""
+    s, run = partial_sync("partial-gone")
+    rc, out = run(f"mv '{s.L}/X' '{s.root}/X-aside'")
+    expect("DONE" in out and "AddressSanitizer" not in out, "access to destroyed item\n" + "\n".join(out.splitlines()[:40]))
+
+
+@test
+def sync_selection_restores_excluded_items():
+    s, run = partial_sync("partial-ok")
+    rc, out = run("true")
+    expect("DONE items=4 inactive=1" in out and s.tree("R") == {"X": "<dir>", "X/a.txt": "a"}, f"{s.tree('R')}\n" + out)
 
 
 def main():

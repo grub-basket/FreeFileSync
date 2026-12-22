@@ -549,9 +549,16 @@ void MainDialog::create(const GlobalConfig& globalCfg, const Zstring& globalCfgF
 
 void MainDialog::create(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& cfgFilePaths,
                         const GlobalConfig& globalCfg, const Zstring& globalCfgFilePath,
-                        bool startComparison)
+                        bool startComparison,
+                        const FfsGuiConfig* lastSavedCfg)
 {
     MainDialog* mainDlg = new MainDialog(guiCfg, cfgFilePaths, globalCfg, globalCfgFilePath);
+
+    if (lastSavedCfg) //MainDialog() considers "guiCfg" as saved
+    {
+        mainDlg->lastSavedCfg_ = *lastSavedCfg;
+        mainDlg->updateUnsavedCfgStatus();
+    }
 
     //avoid Windows 10 white flash when showing dark mode window: https://chromium-review.googlesource.com/c/chromium/src/+/6092335
 #if 0 //variant 1: works, but no fade-in animation
@@ -1155,15 +1162,17 @@ MainDialog::MainDialog(const FfsGuiConfig& guiCfg, const std::vector<Zstring>& c
 MainDialog::~MainDialog()
 {
     std::wstring errorMsg;
+    bool lastSessionSaved = false;
     try //LastRun.ffs_gui
     {
         writeConfig(getConfig(), lastRunConfigPath_); //throw FileError
+        lastSessionSaved = true;
     }
     catch (const FileError& e) { errorMsg += e.toString() + L"\n\n"; }
 
     try //GlobalSettings.xml
     {
-        writeConfig(getGlobalCfgBeforeExit(), globalCfgFilePath_); //throw FileError
+        writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); //throw FileError
     }
     catch (const FileError& e) { errorMsg += e.toString() + L"\n\n"; }
 
@@ -1183,10 +1192,11 @@ MainDialog::~MainDialog()
 
 void MainDialog::onBeforeSystemShutdown()
 {
-    try { writeConfig(getConfig(), lastRunConfigPath_); }
+    bool lastSessionSaved = false;
+    try { writeConfig(getConfig(), lastRunConfigPath_); lastSessionSaved = true; }
     catch (const FileError& e) { logExtraError(e.toString()); }
 
-    try { writeConfig(getGlobalCfgBeforeExit(), globalCfgFilePath_); }
+    try { writeConfig(getGlobalCfgBeforeExit(lastSessionSaved), globalCfgFilePath_); }
     catch (const FileError& e) { logExtraError(e.toString()); }
 }
 
@@ -1318,7 +1328,7 @@ void MainDialog::setGlobalCfgOnInit(const GlobalConfig& globalCfg)
 }
 
 
-GlobalConfig MainDialog::getGlobalCfgBeforeExit()
+GlobalConfig MainDialog::getGlobalCfgBeforeExit(bool lastSessionSaved)
 {
     Freeze(); //no need to Thaw() again!!
     recalcMaxFolderPairsVisible();
@@ -1366,6 +1376,8 @@ GlobalConfig MainDialog::getGlobalCfgBeforeExit()
              globalSettings.mainDlg.config.lastSortAscending) = cfggrid::getDataView(*m_gridCfgHistory).getSortDirection();
     //--------------------------------------------------------------------------------
     globalSettings.mainDlg.config.lastUsedFiles = activeConfigFiles_;
+    if (lastSessionSaved && lastSavedCfg_ != getConfig()) //exit without saveOldConfig(), e.g. system shutdown:
+        globalSettings.mainDlg.config.lastUsedFiles.clear(); //ensure next app start will load [Last session] instead of the original non-modified config selection
 
     //write list of last used folders
     globalSettings.mainDlg.folderHistoryLeft  = folderHistoryLeft_ ->getList();
@@ -3429,6 +3441,29 @@ void MainDialog::onConfigSave(wxCommandEvent& event)
 }
 
 
+namespace
+{
+//wxFD_OVERWRITE_PROMPT only checks the name as typed by the user => ask again if we had to append the file extension
+bool confirmReplaceExisting(wxWindow* parent, const Zstring& filePath) //"false": error/cancel
+{
+    try
+    {
+        if (!itemExists(filePath)) //throw FileError
+            return true;
+    }
+    catch (const FileError& e)
+    {
+        showNotificationDialog(parent, DialogInfoType::error, PopupDialogCfg().setDetailInstructions(e.toString()));
+        return false;
+    }
+
+    return showConfirmationDialog(parent, DialogInfoType::warning, PopupDialogCfg().setTitle(_("Confirm")).
+                                  setMainInstructions(replaceCpy(_("The name %x is already used by another item."), L"%x", fmtPath(getItemName(filePath)))),
+                                  _("Replace")) == ConfirmationButton::accept;
+}
+}
+
+
 bool MainDialog::trySaveConfig(const Zstring* guiCfgPath) //"false": error/cancel
 {
     Zstring cfgFilePath;
@@ -3461,7 +3496,11 @@ bool MainDialog::trySaveConfig(const Zstring* guiCfgPath) //"false": error/cance
 
         cfgFilePath = utfTo<Zstring>(fileSelector.GetPath());
         if (!endsWithAsciiNoCase(cfgFilePath, Zstr(".ffs_gui"))) //no weird shit!
+        {
             cfgFilePath += Zstr(".ffs_gui");          //https://freefilesync.org/forum/viewtopic.php?t=9451#p34724
+            if (!confirmReplaceExisting(this, cfgFilePath))
+                return false;
+        }
 
         globalCfg_.mainDlg.config.lastSelectedFile = cfgFilePath;
     }
@@ -3545,7 +3584,11 @@ bool MainDialog::trySaveBatchConfig(const Zstring* batchCfgPath) //"false": erro
 
         cfgFilePath = utfTo<Zstring>(fileSelector.GetPath());
         if (!endsWithAsciiNoCase(cfgFilePath, Zstr(".ffs_batch"))) //no weird shit!
+        {
             cfgFilePath += Zstr(".ffs_batch");          //https://freefilesync.org/forum/viewtopic.php?t=9451#p34724
+            if (!confirmReplaceExisting(this, cfgFilePath))
+                return false;
+        }
 
         globalCfg_.mainDlg.config.lastSelectedFile = cfgFilePath;
     }
@@ -5090,18 +5133,18 @@ void MainDialog::onStartSync(wxCommandEvent& event)
 
 namespace
 {
-void appendInactive(ContainerObject& conObj, std::vector<FileSystemObject*>& inactiveItems)
+void appendInactive(ContainerObject& conObj, std::vector<std::weak_ptr<FileSystemObject>>& inactiveItems)
 {
     for (FilePair& file : conObj.files())
         if (!file.isActive())
-            inactiveItems.push_back(&file);
+            inactiveItems.push_back(file.weak_from_this());
     for (SymlinkPair& symlink : conObj.symlinks())
         if (!symlink.isActive())
-            inactiveItems.push_back(&symlink);
+            inactiveItems.push_back(symlink.weak_from_this());
     for (FolderPair& folder : conObj.subfolders())
     {
         if (!folder.isActive())
-            inactiveItems.push_back(&folder);
+            inactiveItems.push_back(folder.weak_from_this());
         appendInactive(folder, inactiveItems); //recurse
     }
 }
@@ -5153,7 +5196,7 @@ void MainDialog::startSyncForSelecction(const std::vector<FileSystemObject*>& se
     {
         //---------------------------------------------------------------
         //simulate partial sync by temporarily excluding all other items:
-        std::vector<FileSystemObject*> inactiveItems; //remember inactive (assuming a smaller number than active items)
+        std::vector<std::weak_ptr<FileSystemObject>> inactiveItems; //remember inactive (assuming a smaller number than active items)
         for (BaseFolderPair& baseFolder : asRange(folderCmp_))
             appendInactive(baseFolder, inactiveItems);
 
@@ -5170,9 +5213,10 @@ void MainDialog::startSyncForSelecction(const std::vector<FileSystemObject*>& se
         (
             setActiveStatus(true, folderCmp_);
 
-            //inactive items are expected to still exist after sync! => no need for FileSystemObject::ObjectId
-            for (FileSystemObject* fsObj : inactiveItems)
-            fsObj->setActive(false);
+            //inactive items may be gone after sync: e.g. parent folder was deleted externally since comparison
+            for (const std::weak_ptr<FileSystemObject>& objRef : inactiveItems)
+            if (const std::shared_ptr<FileSystemObject> fsObj = objRef.lock())
+                fsObj->setActive(false);
 
             filegrid::refresh(*m_gridMainL, *m_gridMainC, *m_gridMainR); //e.g. if user cancels confirmation popup
             m_gridOverview->Refresh();
@@ -6246,7 +6290,7 @@ void MainDialog::onMenuOptions(wxCommandEvent& event)
             //should work on macOS/Linux, but not on Windows (until wxWidgets fixes their s...)
 
             //show new dialog, then delete old one
-            MainDialog::create(getConfig(), activeConfigFiles_, getGlobalCfgBeforeExit(), globalCfgFilePath_, false /*startComparison*/);
+            MainDialog::create(getConfig(), activeConfigFiles_, getGlobalCfgBeforeExit(), globalCfgFilePath_, false /*startComparison*/, &lastSavedCfg_);
             Destroy();
         }
         catch (ErrorRestartRequired&)//changing color scheme failed => restart app
@@ -6293,8 +6337,8 @@ void MainDialog::onMenuExportFileList(wxCommandEvent& event)
     {
         std::string&& tmp = utfTo<std::string>(val);
 
-        if (contains(tmp, CSV_SEP))
-            return '"' + tmp + '"';
+        if (contains(tmp, CSV_SEP) || contains(tmp, '"') || contains(tmp, '\n') || contains(tmp, '\r'))
+            return '"' + replaceCpy(tmp, '"', "\"\"") + '"';
         else
             return std::move(tmp);
     };
@@ -6496,7 +6540,7 @@ void MainDialog::switchProgramLanguage(wxLanguage langId)
     newGlobalCfg.programLanguage = langId;
 
     //show new dialog, then delete old one
-    MainDialog::create(getConfig(), activeConfigFiles_, newGlobalCfg, globalCfgFilePath_, false /*startComparison*/);
+    MainDialog::create(getConfig(), activeConfigFiles_, newGlobalCfg, globalCfgFilePath_, false /*startComparison*/, &lastSavedCfg_);
 
     //don't use Close():
     //1. we don't want to show the prompt to save current config in onClose()
