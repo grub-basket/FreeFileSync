@@ -5,6 +5,7 @@ Usage (inside run_sandboxed.sh, see README.md):   python3 regression_test.py [te
     FFS_TEST_VOL2=<dir>  folder on another volume, for the cross-volume cases
 """
 import os
+import subprocess
 import sys
 import traceback
 from pathlib import Path
@@ -295,6 +296,52 @@ def cancelled_archive_keeps_previous_version():
     expect(r.rc == 2, "test setup: the sync should have been cancelled", r)
     expect((s.R / "big.bin").exists(), "test setup: archiving should not have finished", r)
     expect((v / "big.bin").exists(), "the previous version is gone although nothing new was archived", r)
+
+
+# ------------------------------------------------ native.cpp, file_io.cpp ------------------------------------------------
+def failing_system_call(s, code):
+    """environment for the driver: replace system calls (macOS only)"""
+    src = s.write("inject/inject.c", """
+        #include <errno.h>
+        #include <fcntl.h>
+        #include <limits.h>
+        #include <stdio.h>
+        #include <string.h>
+        #include <unistd.h>
+        #define REPLACE(fun, orig) __attribute__((used, section("__DATA,__interpose"))) static struct { const void* a; const void* b; } ip_##orig = {(const void*)fun, (const void*)orig};
+        """ + code)
+    lib = src.with_suffix(".dylib")
+    subprocess.run(["clang", "-dynamiclib", "-o", lib, src], check=True, env={**os.environ, "TMPDIR": str(src.parent)})
+    return {"DYLD_INSERT_LIBRARIES": str(lib)}
+
+
+@test
+def failed_close_is_not_repeated():
+    """After close() has failed the descriptor is gone: closing it again may hit a file that another thread has just opened."""
+    s = Scenario("close-fails")
+    s.write("L/a.txt", "x")
+    env = failing_system_call(s, """
+        static int failedFd = -1;
+        static int myClose(int fd)
+        {
+            char path[PATH_MAX] = "";
+            if (fd == failedFd && fcntl(fd, F_GETFD) == -1)
+                fprintf(stderr, "TEST closed twice\\n");
+            else if (failedFd == -1 && fcntl(fd, F_GETPATH, path) == 0 && strstr(path, "/R/a") && (fcntl(fd, F_GETFL) & O_ACCMODE) == O_WRONLY)
+            {
+                failedFd = fd;
+                close(fd);
+                errno = ENOSPC;
+                fprintf(stderr, "TEST close failed\\n");
+                return -1;
+            }
+            return close(fd);
+        }
+        REPLACE(myClose, close)""")
+    r = s.run(env=env, **MIRROR)
+    expect("TEST close failed" in r.out and "errors=0" not in r.out, "test setup: writing the file should have failed", r)
+    expect("TEST closed twice" not in r.out, "close() was called twice for the same descriptor", r)
+    expect(s.tree("R") == {}, f"incomplete file left behind: {s.tree('R')}", r)
 
 
 def main():
