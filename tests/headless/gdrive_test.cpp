@@ -465,6 +465,7 @@ std::string prepareOverwrite(const std::string& newContent)
     writeLocal(root / "L/report.docx", newContent, T2024 + 100000);
     return id;
 }
+const std::string DB_NAME = ".sync.ffs_db"; //see getDatabaseFilePath() in db_file.cpp
 bool oldReportExists() { for (const fake::Item& i : fake::items) if (i.name == "report.docx" && i.content == "good old version" && !fake::isTrashed(i)) return true; return false; }
 
 void unreadableSourceKeepsOldVersion()
@@ -504,9 +505,9 @@ void overwriteWorks()
     int files = 0;
     for (const fake::Item& i : fake::items)
         if (i.name == "report.docx") { ++files; expect(i.content == "new version", "wrong content"); expect(i.modifiedTime == "2024-01-02T03:46:40.000Z", "wrong modification time " + i.modifiedTime); }
-        else expect(i.mime == gdriveFolderMimeType || i.name == "sync.ffs_db", "left-over: " + i.name);
+        else expect(i.mime == gdriveFolderMimeType || i.name == DB_NAME, "left-over: " + i.name);
     expect(files == 1, "wrong number of files");
-    for (const fake::Item& i : fake::items) if (i.name == "sync.ffs_db") expect(!i.modifiedTime.starts_with("1970"), "sync.ffs_db got the time stamp 1970");
+    for (const fake::Item& i : fake::items) if (i.name == DB_NAME) expect(!i.modifiedTime.starts_with("1970"), "sync.ffs_db got the time stamp 1970");
     const Result r2 = run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay});
     expect(r2.errors.empty() && r2.has("equal report.docx"), "not equal after sync");
 }
@@ -518,10 +519,10 @@ void failedDbUploadKeepsOldDb()
     writeLocal(root / "L/a.txt", "a", T2024);
     expect(run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay}).errors.empty(), "test is broken: first sync failed");
     writeLocal(root / "L/b.txt", "b", T2024);
-    fake::onUploadCommit = [&](const std::string& name) { return name.starts_with("sync") ? fake::errorJson(500, "Internal Error") : ""; };
-    run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay});
+    fake::onUploadCommit = [&](const std::string& name) { return name.starts_with(".sync") ? fake::errorJson(500, "Internal Error") : ""; };
+    expect(!run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay}).errors.empty(), "test is broken: saving the database should have failed");
     bool found = false;
-    for (const fake::Item& i : fake::items) found = found || (i.name == "sync.ffs_db");
+    for (const fake::Item& i : fake::items) found = found || i.name == DB_NAME;
     fake::onUploadCommit = nullptr;
     stdfs::rename(root / "L/a.txt", root / "a.txt.removed"); //the user deletes a file locally
     const Result r = run(local("L"), DRIVE + Zstr("/Backup"), {.variant = SyncVariant::twoWay});
