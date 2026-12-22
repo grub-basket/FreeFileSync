@@ -59,6 +59,17 @@ def exclude_via_context_menu_reaches_all_sibling_folders():
 
 
 @test
+def filter_change_reaches_siblings_of_nested_folder():
+    """An excluded folder must not hide its siblings on any level, nor the siblings of its parent."""
+    s = Scenario("refilter-nested")
+    for d in ("p/a", "p/b", "q/a", "q/b"):
+        s.write(f"R/{d}/x.txt", d)
+    r = s.run("act=refilter:/p/a/|/p/b/|/q/a/", **MIRROR)
+    expect(s.read("R/p/a/x.txt") == "p/a" and s.read("R/p/b/x.txt") == "p/b" and s.read("R/q/a/x.txt") == "q/a", "an excluded folder was deleted", r)
+    expect(s.read("R/q/b/x.txt") is None, "the folder that is not excluded should be deleted", r)
+
+
+@test
 def filter_change_can_reactivate_later_folders():
     """Loosening a filter while an earlier folder stays excluded must bring the later folders back."""
     s = Scenario("reinclude")
@@ -90,12 +101,99 @@ def manual_delete_updates_direction_twoway():
 
 
 @test
+def manual_delete_updates_direction_right_side():
+    """Two way, other side: deleting the right copy of an in-sync file by hand must delete the left copy."""
+    s = Scenario("mandel-right")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/a.txt", "x", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run()
+    r = s.run("act=delete:R:a.txt")
+    expect(s.read("L/a.txt") is None and s.read("L/keep.txt") == "k", "deletion was not propagated", r)
+
+
+@test
+def manual_delete_updates_direction_symlink():
+    s = Scenario("mandel-link")
+    for side in (s.L, s.R):
+        (side / "link").symlink_to("target"); os.utime(side / "link", (now() - 1000,) * 2, follow_symlinks=False)
+    r = s.run("act=delete:R:link", symlinks="link", **MIRROR)
+    expect((s.R / "link").is_symlink(), "the link is still missing after a 'successful' mirror sync", r)
+
+
+@test
+def manual_delete_of_folder_updates_children():
+    """Two way: deleting an in-sync folder by hand must be propagated with all its contents."""
+    s = Scenario("mandel-folder")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/d/a.txt", "x", t); s.write(f"{side}/d/sub/b.txt", "y", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run()
+    r = s.run("act=delete:L:d")
+    expect(s.tree("R") == {"keep.txt": "k"}, "deletion was not propagated", r)
+    expect(s.tree("L") == {"keep.txt": "k"}, "deletion was undone", r)
+
+
+@test
+def manual_delete_of_folder_keeps_new_file_on_other_side():
+    """Two way: a file that exists only on the right was never in sync, so deleting its left parent folder must not delete it."""
+    s = Scenario("mandel-folder-new")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/d/a.txt", "x", t)
+    s.run()
+    s.write("R/d/new.txt", "only copy")
+    r = s.run("act=delete:L:d")
+    expect(s.read("R/d/new.txt") == "only copy", "the only copy of a new file was deleted", r)
+    expect(s.read("R/d/a.txt") is None, "deletion was not propagated", r)
+
+
+@test
 def copy_to_symlink_creates_missing_parent():
     s = Scenario("copyto-link")
     s.write("L/sub/a.txt", "x"); (s.L / "sub/link").symlink_to("a.txt")
     r = s.run(f"act=copyto:L:sub/link:0:{s.root}/T", symlinks="link", plan=1, **MIRROR)
     expect("EXCEPTION" not in r.out, "crash", r)
     expect((s.root / "T/sub/link").is_symlink(), "link was not copied", r)
+
+
+@test
+def copy_to_symlink_failure_is_reported():
+    """A symlink that can't be copied is an error message, not a crash."""
+    s = Scenario("copyto-link-gone")
+    (s.L / "link").symlink_to("a.txt"); (s.root / "T").mkdir()
+    r = s.run(f"hook=LOG Creating symbolic link::mv '{s.L}/link' '{s.root}/link-aside'",
+              f"act=copyto:L:link:0:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("HOOK" in r.out, "test setup: hook did not run", r)
+    expect("EXCEPTION" not in r.out and "errors=1" in r.out, "the failure was not reported as an error", r)
+
+
+@test
+def copy_to_symlink_failure_keeps_existing_target():
+    """'Copy to' with overwrite must not delete the existing target if the symlink can't be created."""
+    s = Scenario("copyto-link-keep")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"hook=LOG Creating symbolic link::mv '{s.L}/link' '{s.root}/link-aside'",
+              f"act=copyto:L:link:1:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("HOOK" in r.out, "test setup: hook did not run", r)
+    expect(s.tree("T") == {"link": "earlier copy"}, "the existing target was deleted, or something was left behind", r)
+
+
+@test
+def copy_to_symlink_overwrites_existing_target():
+    s = Scenario("copyto-link-over")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"act=copyto:L:link:1:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect("errors=0" in r.out and os.listdir(s.root / "T") == ["link"], "copy failed, or a temporary item was left behind", r)
+    expect((s.root / "T/link").is_symlink() and os.readlink(s.root / "T/link") == "a.txt", "the target was not replaced", r)
+
+
+@test
+def copy_to_symlink_without_overwrite_keeps_existing_target():
+    s = Scenario("copyto-link-noover")
+    (s.L / "link").symlink_to("a.txt"); s.write("T/link", "earlier copy")
+    r = s.run(f"act=copyto:L:link:0:{s.root}/T", symlinks="link", plan=1, **MIRROR)
+    expect(s.tree("T") == {"link": "earlier copy"} and "errors=1" in r.out, "the existing target should stay, with an error", r)
 
 
 # ------------------------------------------------ comparison.cpp ------------------------------------------------
@@ -110,12 +208,83 @@ def read_error_protects_item_with_other_case():
 
 
 @test
+def read_error_on_right_protects_item_with_other_case():
+    """The same with sides swapped, two way: an item that can't be read on the right was not deleted there."""
+    s = Scenario("readerr-case-right")
+    t = now() - 1000
+    for side in "LR":
+        s.write(f"{side}/abc.txt", "only good copy", t); s.write(f"{side}/keep.txt", "k", t)
+    s.run(symlinks="follow")
+    s.remove("R/abc.txt"); (s.R / "ABC.txt").symlink_to("missing-target")
+    r = s.run(symlinks="follow")
+    expect(s.read("L/abc.txt") == "only good copy", "the good copy was deleted", r)
+
+
+@test
+def read_error_protects_item_with_other_unicode_form():
+    s = Scenario("readerr-unicode")
+    (s.L / "Caf\u00e9.txt").symlink_to("missing-target")
+    s.write("R/Cafe\u0301.txt", "only good copy")
+    r = s.run(symlinks="follow", **MIRROR)
+    expect(s.read("R/Cafe\u0301.txt") == "only good copy", "the good copy was deleted", r)
+
+
+@test
+def read_error_protects_item_in_folder_with_other_case():
+    """Folder and file name differ; also a whole folder on the right is protected if its left counterpart can't be read."""
+    s = Scenario("readerr-folder-case")
+    (s.L / "Dir").mkdir()
+    (s.L / "Dir/ABC").symlink_to("missing-target"); (s.L / "Dir/SUB").symlink_to("missing-target")
+    s.write("R/dir/abc", "only good copy"); s.write("R/dir/sub/x.txt", "only good copy 2"); s.write("R/dir/extra.txt", "surplus")
+    r = s.run(symlinks="follow", **MIRROR)
+    files = sorted(v for v in s.tree("R").values() if v != "<dir>")
+    expect(files == ["only good copy", "only good copy 2"], f"wrong files left: {files}", r)
+
+
+@test
+def read_error_protects_item_from_similar_name():
+    """'ABC.txt' can't be read and 'abc.txt' is another file: it must not replace the right copy of 'ABC.txt'."""
+    s = Scenario("readerr-similar")
+    (s.L / "ABC.txt").symlink_to("missing-target"); s.write("L/abc.txt", "another file!", now())
+    s.write("R/ABC.txt", "only good copy", now() - 5000)
+    r = s.run(symlinks="follow", **MIRROR)
+    expect(s.read("R/ABC.txt") == "only good copy", "the good copy was overwritten", r)
+
+
+@test
 def read_error_protects_item_with_same_case():
     s = Scenario("readerr-same")
     (s.L / "abc.txt").symlink_to("missing-target")
     s.write("R/abc.txt", "only good copy")
     r = s.run(symlinks="follow", **MIRROR)
     expect(s.read("R/abc.txt") == "only good copy", "the good copy was deleted", r)
+
+
+@test
+def read_error_keeps_db_entry_with_special_names():
+    """The same as with '|' for all other characters that have a meaning in a filter phrase, e.g. at the begin or end only."""
+    names = ["line\nbreak", "colon:", "colons::", " blank-left", "blank-right ", "tab\t", "star*", "*", "ques?tion", "back\\slash", "|", ":", "plain"]
+    s = Scenario("readerr-special")
+    for n in names:
+        s.write(f"L/{n}/f.txt", "x"); s.write(f"L/sub/{n}/f.txt", "x")
+    s.write("L/other.txt", "1")
+    r = s.run()
+    dirs = [d for n in names for d in (n, f"sub/{n}")]
+    missing = [d for d in dirs if s.read(f"R/{d}/f.txt") != "x"]
+    expect(not missing, f"test setup: not copied: {missing}", r)
+    for d in dirs:
+        for side in (s.L, s.R):
+            os.chmod(side / d, 0)
+    s.write("L/other.txt", "22", now() + 100)
+    s.run()
+    for d in dirs:
+        for side in (s.L, s.R):
+            os.chmod(side / d, 0o755)
+    for d in dirs:
+        s.remove(f"L/{d}/f.txt")
+    r = s.run()
+    undone = [d for d in dirs if s.read(f"R/{d}/f.txt") is not None or s.read(f"L/{d}/f.txt") is not None]
+    expect(not undone, f"the deletion was undone instead of propagated: {undone}", r)
 
 
 @test

@@ -988,10 +988,9 @@ private:
                 //exclude all files dirs in subfolders => incompatible with STRATEGY_OR!
                 auto onFsItem = [](FileSystemObject& fsObj) { fsObj.setActive(false); };
                 visitFSObjectRecursively(static_cast<ContainerObject&>(folder), onFsItem, onFsItem, onFsItem);
-                return;
             }
-
-            recurse(folder);
+            else
+                recurse(folder);
         }
     }
 
@@ -1336,8 +1335,25 @@ void copyToAlternateFolderFrom(const std::vector<const FileSystemObject*>& rowsT
 
                 copyItem(targetPath, [&](const std::function<void()>& deleteTargetItem) //throw FileError
                 {
-                    deleteTargetItem(); //throw FileError
-                    AFS::copySymlink(sourcePath, targetPath, false /*copyFilePermissions*/); //throw FileError
+                    const std::optional<AbstractPath> targetParentPath = AFS::getParentPath(targetPath);
+
+                    if (overwriteIfExists && deleteTargetItem && targetParentPath)
+                    {
+                        //like copyFileTransactional(): don't delete existing target before the new symlink was created, e.g. not supported by target device
+                        const uint32_t shortGuid = getCrc32(generateGUID());
+                        const AbstractPath targetPathTmp = AFS::appendRelPath(*targetParentPath, Zstr("FFS-") + //don't derive from item name: avoid file name length limitations
+                                                                              printNumber<Zstring>(Zstr("%08x"), static_cast<unsigned int>(shortGuid)) + AFS::TEMP_FILE_ENDING);
+
+                        AFS::copySymlink(sourcePath, targetPathTmp, false /*copyFilePermissions*/); //throw FileError
+
+                        ZEN_ON_SCOPE_FAIL(try { AFS::removeSymlinkPlain(targetPathTmp); }
+                                              catch (const FileError& e) { logExtraError(e.toString()); });
+
+                        deleteTargetItem(); //throw FileError
+                        AFS::moveAndRenameItem(targetPathTmp, targetPath); //throw FileError, (ErrorMoveUnsupported)
+                    }
+                    else //already existing: fail
+                        AFS::copySymlink(sourcePath, targetPath, false /*copyFilePermissions*/); //throw FileError
                 });
                 statReporter.reportDelta(1, 0);
             });
@@ -1500,6 +1516,17 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
 
             if (!fsObj->isEmpty<side>()) //element may be implicitly deleted, e.g. if parent folder was deleted first
             {
+                //remember which items were in sync: not possible anymore after removeItem()
+                std::vector<FileSystemObject*> itemsEqual;
+                {
+                    auto onFsItem = [&itemsEqual](FileSystemObject& fsObj2)
+                    {
+                        if (fsObj2.getCategory() == FILE_EQUAL)
+                            itemsEqual.push_back(&fsObj2);
+                    };
+                    visitFSObjectRecursively(*fsObj, onFsItem, onFsItem, onFsItem);
+                }
+
                 visitFSObject(*fsObj, [&](FolderPair& folder)
                 {
                     if (folder.isFollowedSymlink<side>())
@@ -1526,10 +1553,9 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
                     symlink.removeItem<side>();
                 });
                 //------- no-throw from here on -------
-                const CompareFileResult catOld = fsObj->getCategory();
 
                 //update sync direction: don't call redetermineSyncDirection() because user may have manually changed directions
-                if (catOld == CompareFileResult::FILE_EQUAL)
+                if (!itemsEqual.empty())
                 {
                     const SyncDirection newDir = [&]
                     {
@@ -1544,9 +1570,11 @@ void deleteFilesOneSide(const std::vector<FileSystemObject*>& rowsToDelete,
                         }
                     }();
 
-                    setSyncDirectionRec(newDir, *fsObj); //set new direction (recursively)
+                    for (FileSystemObject* fsObj2 : itemsEqual)
+                        if (!fsObj2->isPairEmpty()) //e.g. deleted earlier on the other side
+                            fsObj2->setSyncDir(newDir);
                 }
-                //else: keep old syncDir_
+                //all other items: keep old syncDir_, e.g. don't delete a new file on the other side just because its parent folder was deleted here
             }
         }, callback); //throw X
 }
