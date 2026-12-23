@@ -23,9 +23,15 @@ Settings (environment variables):
 
 Example:
 
-    ./build.sh /Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed
-    FFS_DRIVER=/Volumes/RAMDisk/_claude-test-ffs-data-safety/fixed/ffs_headless \
-        ./run_sandboxed.sh /Volumes/FFSTEST/_claude-test-ffs:/Volumes/RAMDisk/_claude-test-ffs-data-safety/_claude-test-vol2 python3 regression_test.py
+    ./build.sh <build folder>
+    export FFS_DRIVER=<build folder>/ffs_headless
+    export FFS_TEST_BASE=/Volumes/<case-sensitive volume>/_claude-test-ffs
+    export FFS_TEST_VOL2=/Volumes/<another volume>/_claude-test-vol2
+    mkdir -p "$FFS_TEST_BASE" "$FFS_TEST_VOL2"
+    ./run_sandboxed.sh "$FFS_TEST_BASE:$FFS_TEST_VOL2" python3 regression_test.py
+
+Always set these variables: the default paths in the scripts belong to the computer the tests were written on.
+Use throwaway volumes, for example disk images made with `hdiutil create`.
 
 A folder path `remote:<local path>` or `cloud:<local path>` is handled by a stand-in for FTP/SFTP or Google Drive (see `macos_shim/stubs.cpp`): a different device type without permissions, whose files are stored in the local folder.
 
